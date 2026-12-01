@@ -88,7 +88,7 @@ app.use(
 );
 
 // Parse JSON for other API requests
-app.use(express.json());
+
 
 // Application routes
 app.use(systemRoutes);
