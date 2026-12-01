@@ -41,29 +41,7 @@ app.use(
 );
 
 // Initialize MongoDB and booking indexes once per server instance
-let databaseInitializationPromise;
 
-async function initializeDatabase() {
-  if (!databaseInitializationPromise) {
-    databaseInitializationPromise = (async () => {
-      await connectToMongoDB();
-
-      try {
-        await ensureBookingIndexes();
-      } catch (error) {
-        console.warn(
-          "Failed to ensure booking indexes:",
-          error?.message ?? error,
-        );
-      }
-    })().catch((error) => {
-      databaseInitializationPromise = undefined;
-      throw error;
-    });
-  }
-
-  return databaseInitializationPromise;
-}
 
 // Ensure database is ready before handling API requests
 app.use(async (req, res, next) => {
