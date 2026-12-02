@@ -4,13 +4,9 @@ import { mongodbAdapter } from "@better-auth/mongo-adapter";
 import { jwt } from "better-auth/plugins";
 
 import { getDatabase, mongoClient } from "./db.js";
+import { getTrustedOrigins } from "./origins.js";
 
-const trustedOrigins = [
-  process.env.CLIENT_URL,
-  ...(process.env.NODE_ENV !== "production"
-    ? ["http://localhost:3000"]
-    : []),
-].filter(Boolean);
+const trustedOrigins = getTrustedOrigins();
 
 export const auth = betterAuth({
   baseURL:
