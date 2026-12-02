@@ -18,22 +18,15 @@ export const serviceModes = ["Home Visit", "Shop Drop-off"];
 // GET /api/services — server-side search, filter, sort, pagination
 export async function listPublicServices(req, res) {
   try {
-    const {
-      page: pageParam = req.query.page,
-      limit: limitParam = req.query.limit,
-      search: searchParam = undefined,
-      category: categoryParam = undefined,
-      serviceMode: serviceModeParam = undefined,
-      sort: sortParam = undefined,
-    } = req.query;
+    const { page, limit, search, category, serviceMode, sort } = req.query;
 
     const result = await searchServices({
-      page: Number(page),
-      limit: Number(limit),
-      search: searchParam = undefined,
-      category: categoryParam = undefined,
-      serviceMode: serviceModeParam = undefined,
-      sort: sortParam = undefined,
+      page: Number(page) || 1,
+      limit: Number(limit) || 10,
+      search: typeof search === "string" ? search : undefined,
+      category: typeof category === "string" ? category : undefined,
+      serviceMode: typeof serviceMode === "string" ? serviceMode : undefined,
+      sort: typeof sort === "string" ? sort : undefined,
     });
 
     return res.status(200).json({

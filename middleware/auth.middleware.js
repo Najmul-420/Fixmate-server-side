@@ -285,7 +285,7 @@ export function preventTechnicianBooking() {
 }
 
 // Public auth rules - without regex complexity
-function enforcePublicAuthRules(req, res, next) {
+export function enforcePublicAuthRules(req, res, next) {
   if (req.method !== "POST") return next();
 
   // Get path without query string, simple approach
