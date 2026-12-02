@@ -1,50 +1,47 @@
-
 import { Router } from "express";
-
 import {
-  listAccounts,
-  moderateService,
+  listAdminUsers,
   updateAccountRole,
-  listAdminTransactions,
+  listAdminBookings,
+  listAdminPayments,
 } from "../controllers/admin.controller.js";
-
 import {
-  requireAuthUser,
-  requireSameOrigin,
+  verifyToken,
+  verifyAdmin,
 } from "../middleware/auth.middleware.js";
 
 const router = Router();
 
 // Admin: view all user accounts.
 router.get(
-  "/api/admin/accounts",
-  requireSameOrigin,
-  requireAuthUser("admin", "Admin access is required."),
-  listAccounts,
+  "/api/admin/users",
+  verifyToken(),
+  verifyAdmin(),
+  listAdminUsers,
 );
 
-// Admin: approve or reject services.
+// Admin: update user role.
 router.patch(
-  "/api/admin/services/:id",
-  requireSameOrigin,
-  requireAuthUser("admin", "Admin access is required."),
-  moderateService,
-);
-
-// Admin: update customer or technician role.
-router.patch(
-  "/api/admin/accounts/:id/role",
-  requireSameOrigin,
-  requireAuthUser("admin", "Admin access is required."),
+  "/api/admin/users/:id/role",
+  verifyToken(),
+  verifyAdmin(),
   updateAccountRole,
 );
 
-// Admin: view all transactions and revenue summary.
+// Admin: view all bookings.
 router.get(
-  "/api/admin/transactions",
-  requireSameOrigin,
-  requireAuthUser("admin", "Admin access is required."),
-  listAdminTransactions,
+  "/api/admin/bookings",
+  verifyToken(),
+  verifyAdmin(),
+  listAdminBookings,
+);
+
+// Admin: view all transactions/payments.
+router.get(
+  "/api/admin/payments",
+  verifyToken(),
+  verifyAdmin(),
+  listAdminPayments,
 );
 
 export default router;

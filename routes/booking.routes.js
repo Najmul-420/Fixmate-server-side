@@ -1,51 +1,69 @@
 import { Router } from "express";
-import { requireAuthUser, requireSameOrigin } from "../middleware/auth.middleware.js";
 import {
   createBooking,
   getBookingById,
-  listAllBookings,
-  listAssignedBookings,
   listMyBookings,
+  listAssignedBookings,
+  listAllBookings,
   updateBookingStatus,
 } from "../controllers/booking.controller.js";
+import {
+  verifyToken,
+  verifyCustomer,
+  verifyTechnician,
+  verifyAdmin,
+  verifyResourceOwner,
+  preventTechnicianBooking,
+} from "../middleware/auth.middleware.js";
 
 const router = Router();
 
-// Literal paths must be declared before "/api/bookings/:id".
+// POST /api/bookings -> verifyToken, verifyCustomer, preventTechnicianBooking
 router.post(
   "/api/bookings",
-  requireSameOrigin,
-  requireAuthUser("customer", "Sign in as a customer to book a service."),
+  verifyToken(),
+  verifyCustomer(),
+  preventTechnicianBooking(),
   createBooking,
 );
+
+// GET /api/bookings/my -> verifyToken, verifyCustomer
 router.get(
-  "/api/bookings/mine",
-  requireSameOrigin,
-  requireAuthUser(undefined, "Sign in to view your bookings."),
+  "/api/bookings/my",
+  verifyToken(),
+  verifyCustomer(),
   listMyBookings,
 );
+
+// GET /api/bookings/technician -> verifyToken, verifyTechnician
 router.get(
-  "/api/bookings/assigned",
-  requireSameOrigin,
-  requireAuthUser("technician", "Sign in as a technician to view requests."),
+  "/api/bookings/technician",
+  verifyToken(),
+  verifyTechnician(),
   listAssignedBookings,
 );
+
+// GET /api/bookings -> verifyToken, verifyAdmin
 router.get(
   "/api/bookings",
-  requireSameOrigin,
-  requireAuthUser("admin", "Admin access is required."),
+  verifyToken(),
+  verifyAdmin(),
   listAllBookings,
 );
+
+// GET /api/bookings/:id -> verifyResourceOwner (participant or admin)
 router.get(
   "/api/bookings/:id",
-  requireSameOrigin,
-  requireAuthUser(undefined, "Sign in to view this booking."),
+  verifyResourceOwner(),
   getBookingById,
 );
+
+// PATCH /api/bookings/:id/status -> verifyToken, verifyCustomer for cancel,
+// verifyTechnician for accept/in-progress/completed
 router.patch(
   "/api/bookings/:id/status",
-  requireSameOrigin,
-  requireAuthUser(undefined, "Sign in to update this booking."),
+  verifyToken(),
+  verifyResourceOwner(),
   updateBookingStatus,
 );
 

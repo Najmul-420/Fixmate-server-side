@@ -1,4 +1,3 @@
-
 import { ObjectId } from "mongodb";
 import Stripe from "stripe";
 
@@ -67,7 +66,7 @@ function toISOString(value) {
     : date.toISOString();
 }
 
-// POST /api/payments/checkout
+// POST /api/payments/create-checkout-session -> verifyToken, verifyCustomer
 export async function createCheckoutSession(req, res) {
   const user = req.authUser;
   const bookingId = req.body?.bookingId;
@@ -82,8 +81,6 @@ export async function createCheckoutSession(req, res) {
       400
     );
   }
-
-  let paymentId = null;
 
   try {
     if (!user?.id) {
@@ -160,25 +157,29 @@ export async function createCheckoutSession(req, res) {
     const payments = getDatabase().collection("payments");
     const bookingKey = getBookingId(booking);
 
+    // Idempotency check: if a pending payment already exists for this bookingId + customerId, reuse it
     const existingPayment = await payments.findOne({
       bookingId: bookingKey,
       customerId: String(user.id),
       status: "pending",
-      sessionId: { $exists: true, $ne: null },
+      $or: [
+        { sessionId: { $exists: true } },
+        { paymentIntentId: { $exists: true } },
+      ],
     });
 
-    if (existingPayment?.sessionId) {
-      const existingSession =
-        await stripe.checkout.sessions.retrieve(
+    if (existingPayment) {
+      // If the existing session is still open, return its URL
+      if (existingPayment.sessionId) {
+        const existingSession = await stripe.checkout.sessions.retrieve(
           existingPayment.sessionId
         );
 
-      if (
-        existingSession.status === "open" &&
-        existingSession.url
-      ) {
-        const updatedSession =
-          await stripe.checkout.sessions.update(
+        if (
+          existingSession.status === "open" &&
+          existingSession.url
+        ) {
+          const updatedSession = await stripe.checkout.sessions.update(
             existingSession.id,
             {
               metadata: {
@@ -189,41 +190,115 @@ export async function createCheckoutSession(req, res) {
             }
           );
 
-        return res.status(200).json({
-          data: {
-            checkoutUrl: updatedSession.url,
-          },
-        });
-      }
-
-      if (
-        existingSession.status === "complete" &&
-        existingSession.payment_status === "paid"
-      ) {
-        return sendError(
-          res,
-          "Your previous payment is being processed. Please wait.",
-          409
-        );
-      }
-
-      await payments.updateOne(
-        {
-          _id: existingPayment._id,
-          status: "pending",
-        },
-        {
-          $set: {
-            status: "expired",
-            updatedAt: new Date(),
-          },
+          return res.status(200).json({
+            data: {
+              checkoutUrl: updatedSession.url,
+            },
+          });
         }
-      );
+
+        if (
+          existingSession.status === "complete" &&
+          existingSession.payment_status === "paid"
+        ) {
+          // Already paid, update booking payment status
+          const booking = await findBookingById(bookingKey);
+          if (booking && booking.paymentStatus !== "paid") {
+            await getDatabase()
+              .collection("bookings")
+              .updateOne(
+                { ...getBookingLookup(booking), status: "completed" },
+                {
+                  $set: {
+                    paymentStatus: "paid",
+                    paidAt: new Date(),
+                  },
+                }
+              );
+          }
+
+          // Mark payment as succeeded
+          await payments.updateOne(
+            { _id: existingPayment._id },
+            {
+              $set: {
+                status: "succeeded",
+                paymentIntentId: existingPayment.paymentIntentId,
+                paidAt: new Date(),
+                updatedAt: new Date(),
+              },
+            }
+          );
+
+          return res.status(200).json({
+            data: {
+              checkoutUrl: existingSession.url,
+            },
+          });
+        }
+
+        // Session expired or error, create a new one
+        await payments.updateOne(
+          { _id: existingPayment._id },
+          {
+            $set: {
+              status: "expired",
+              updatedAt: new Date(),
+            },
+          }
+        );
+      } else if (existingPayment.paymentIntentId) {
+        // Use existing payment intent
+        const existingIntent = await stripe.paymentIntents.retrieve(
+          existingPayment.paymentIntentId
+        );
+
+        if (
+          existingIntent.status === "succeeded" ||
+          existingIntent.status === "charged"
+        ) {
+          // Already paid, update booking and payment records
+          const booking = await findBookingById(bookingKey);
+          if (booking && booking.paymentStatus !== "paid") {
+            await getDatabase()
+              .collection("bookings")
+              .updateOne(
+                { ...getBookingLookup(booking), status: "completed" },
+                {
+                  $set: {
+                    paymentStatus: "paid",
+                    paidAt: new Date(),
+                  },
+                }
+              );
+          }
+
+          await payments.updateOne(
+            { _id: existingPayment._id },
+            {
+              $set: {
+                status: "succeeded",
+                paymentIntentId: existingPayment.paymentIntentId,
+                paidAt: new Date(),
+                updatedAt: new Date(),
+              },
+            }
+          );
+
+          return res.status(200).json({
+            data: {
+              checkoutUrl: undefined,
+              paymentIntentId: existingPayment.paymentIntentId,
+            },
+          });
+        }
+      }
     }
 
-    paymentId = new ObjectId();
     const now = new Date();
 
+    // Create new payment record
+    const paymentId = new ObjectId();
     await payments.insertOne({
       _id: paymentId,
       bookingId: bookingKey,
@@ -256,8 +331,7 @@ export async function createCheckoutSession(req, res) {
               unit_amount: amountInCents,
               product_data: {
                 name:
-                  booking.serviceTitle ||
-                  "FixMate Repair Service",
+                  booking.serviceTitle || "FixMate Repair Service",
                 description: `Booking ID: ${bookingKey}`,
               },
             },
@@ -287,6 +361,7 @@ export async function createCheckoutSession(req, res) {
         },
       });
     } catch (error) {
+      // If session creation fails, mark payment as failed
       await payments.updateOne(
         { _id: paymentId },
         {
@@ -313,179 +388,152 @@ export async function createCheckoutSession(req, res) {
   }
 }
 
-// GET /api/payments/history
-// Returns payment history belonging only to the authenticated customer.
-export async function getCustomerPaymentHistory(req, res) {
+// GET /api/payments/verify?session_id=... -> verifyToken, verifyCustomer
+export async function verifyPayment(req, res) {
   const user = req.authUser;
+  const sessionId = req.query.session_id;
+
+  if (!sessionId) {
+    return sendError(res, "Session ID is required.", 400);
+  }
 
   try {
-    if (!user?.id) {
+    const stripe = getStripe();
+    const session = await stripe.checkout.sessions.retrieve(sessionId);
+
+    if (session.payment_status !== "paid") {
       return sendError(
         res,
-        "Authenticated customer not found.",
-        401
+        "Payment not completed.",
+        409
       );
     }
 
-    const paymentsCollection =
-      getDatabase().collection("payments");
+    const bookingId = String(session.client_reference_id || "");
+    const paymentId = String(session.metadata?.paymentId || "");
 
-    // Always use the authenticated user's ID.
-    const payments = await paymentsCollection
-      .find({
-        customerId: String(user.id),
-      })
-      .sort({ createdAt: -1 })
-      .limit(100)
-      .toArray();
-
-    const bookingIds = [
-      ...new Set(
-        payments
-          .map((payment) => String(payment.bookingId || ""))
-          .filter(Boolean)
-      ),
-    ];
-
-    let bookings = [];
-
-    if (bookingIds.length > 0) {
-      const bookingLookup = [
-        { id: { $in: bookingIds } },
-      ];
-
-      const objectIds = bookingIds
-        .filter((id) => ObjectId.isValid(id))
-        .map((id) => new ObjectId(id));
-
-      if (objectIds.length > 0) {
-        bookingLookup.push({
-          _id: { $in: objectIds },
-        });
-      }
-
-      bookings = await getDatabase()
-        .collection("bookings")
-        .find({
-          $or: bookingLookup,
-        })
-        .toArray();
+    if (!bookingId) {
+      return sendError(res, "Booking ID is missing.", 400);
     }
 
-    const bookingMap = new Map();
+    const paymentsCollection = getDatabase().collection("payments");
+    const bookingsCollection = getDatabase().collection("bookings");
 
-    for (const booking of bookings) {
-      if (booking.id) {
-        bookingMap.set(
-          String(booking.id),
-          booking
-        );
-      }
-
-      if (booking._id) {
-        bookingMap.set(
-          String(booking._id),
-          booking
-        );
-      }
-    }
-
-    const history = payments.map((payment) => {
-      const bookingId = String(payment.bookingId || "");
-      const booking = bookingMap.get(bookingId);
-
-      return {
-        id: String(payment._id),
-
-        transactionId:
-          payment.paymentIntentId ||
-          payment.sessionId ||
-          String(payment._id),
-
-        bookingId,
-
-        bookingTitle:
-          booking?.serviceTitle ||
-          "Repair Service",
-
-        technicianName:
-          booking?.technicianName || "—",
-
-        amount: payment.amount,
-        currency: payment.currency,
-
-        date: toISOString(
-          payment.paidAt ||
-          payment.updatedAt ||
-          payment.createdAt
-        ),
-
-        status: payment.status,
-      };
+    // Check if this payment already exists for this booking (idempotency)
+    let payment = await paymentsCollection.findOne({
+      bookingId,
+      $or: [
+        { sessionId: sessionId },
+        { paymentIntentId: paymentId },
+      ],
     });
 
+    if (!payment) {
+      // Create payment record if it doesn't exist
+      const amount = Math.round(
+        Number(session.amount_total) / 100
+      );
+
+      payment = await paymentsCollection.insertOne({
+        bookingId,
+        customerId: user.id,
+        customerEmail: user.email,
+        amount,
+        currency: session.currency || "usd",
+        status: "succeeded",
+        sessionId,
+        paymentIntentId: paymentId,
+        paidAt: new Date(),
+        createdAt: new Date(),
+        updatedAt: new Date(),
+      }).then(() => {
+        return {
+          ...payment,
+          _id: payment.insertedId,
+        };
+      });
+    }
+
+    // Update booking payment status
+    const booking = await findBookingById(bookingId);
+    if (booking) {
+      await bookingsCollection.updateOne(
+        { ...getBookingLookup(booking) },
+        {
+          $set: {
+            paymentStatus: "paid",
+            paidAt: new Date(),
+          },
+        }
+      );
+    }
+
     return res.status(200).json({
-      success: true,
       data: {
-        payments: history,
-        total: history.length,
+        status: "paid",
+        bookingId,
+        amount: session.amount_total,
+        currency: session.currency,
       },
     });
   } catch (error) {
-    console.error(
-      "Failed to fetch customer payment history:",
-      error
-    );
-
+    console.error("Payment verification failed:", error);
     return sendError(
       res,
-      "Could not load payment history.",
+      "Payment verification failed.",
       500
     );
   }
 }
 
-// POST /api/payments/webhook
+// GET /api/payments/history -> verifyToken, verifyCustomer
+export async function getCustomerPaymentHistory(req, res) {
+  const user = req.authUser;
+  
+  if (!user?.id) {
+    return sendError(res, "Authenticated customer not found.", 401);
+  }
+
+  const paymentsCollection = getDatabase().collection("payments");
+  
+  const payments = await paymentsCollection
+    .find({ customerId: user.id })
+    .sort({ createdAt: -1 })
+    .limit(100)
+    .toArray();
+
+  return res.status(200).json({
+    success: true,
+    data: payments
+  });
+}
+
+
+// Stripe webhook.
 export async function handleStripeWebhook(req, res) {
   const webhookSecret = process.env.STRIPE_WEBHOOK_SECRET;
   const signature = req.headers["stripe-signature"];
 
   if (!webhookSecret) {
-    return res
-      .status(503)
-      .send("Stripe webhook is not configured.");
+    return res.status(503).send("Stripe webhook is not configured.");
   }
 
   if (!signature || !Buffer.isBuffer(req.body)) {
-    return res
-      .status(400)
-      .send("Invalid webhook request.");
+    return res.status(400).send("Invalid webhook request.");
   }
 
   let event;
-
   try {
     const stripe = getStripe();
-
     event = stripe.webhooks.constructEvent(
       req.body,
       signature,
       webhookSecret
     );
-
-    console.log(
-      "Stripe webhook signature verified:",
-      event.type
-    );
+    console.log("Stripe webhook signature verified:", event.type);
   } catch (error) {
-    console.error(
-      "Stripe webhook signature verification failed:",
-      error
-    );
-
-    return res
-      .status(400)
-      .send("Invalid webhook signature.");
+    console.error("Stripe webhook signature verification failed:", error);
+    return res.status(400).send("Invalid webhook signature.");
   }
 
   try {
@@ -519,68 +567,43 @@ export async function handleStripeWebhook(req, res) {
       }
 
       if (!payment) {
-        console.error(
-          "Payment record not found:",
-          session.id
-        );
-
-        return res
-          .status(404)
-          .send("Payment record not found.");
+        console.error("Payment record not found:", session.id);
+        return res.status(404).send("Payment record not found.");
       }
 
       const bookingId = String(payment.bookingId || "");
 
       if (!bookingId) {
-        return res
-          .status(400)
-          .send("Booking ID is missing.");
+        return res.status(400).send("Booking ID is missing.");
       }
 
       if (
         payment.status !== "pending" &&
         payment.status !== "succeeded"
       ) {
-        return res
-          .status(409)
-          .send("Payment is not pending.");
+        return res.status(409).send("Payment is not pending.");
       }
 
-      const expectedAmount = Math.round(
-        Number(payment.amount) * 100
-      );
+      const expectedAmount = Math.round(Number(payment.amount) * 100);
 
       if (
         !Number.isFinite(expectedAmount) ||
         session.amount_total !== expectedAmount ||
         session.currency !== payment.currency
       ) {
-        console.error(
-          "Payment amount or currency mismatch."
-        );
-
-        return res
-          .status(400)
-          .send("Payment amount or currency mismatch.");
+        console.error("Payment amount or currency mismatch.");
+        return res.status(400).send("Payment amount or currency mismatch.");
       }
 
       const booking = await findBookingById(bookingId);
 
       if (!booking) {
-        console.error(
-          "Booking not found:",
-          bookingId
-        );
-
-        return res
-          .status(404)
-          .send("Booking not found.");
+        console.error("Booking not found:", bookingId);
+        return res.status(404).send("Booking not found.");
       }
 
       if (booking.status !== "completed") {
-        return res
-          .status(409)
-          .send("Booking is not completed.");
+        return res.status(409).send("Booking is not completed.");
       }
 
       const paymentIntentId =
@@ -599,19 +622,15 @@ export async function handleStripeWebhook(req, res) {
             paymentStatus: "paid",
             paidAt: new Date(),
             stripePaymentIntentId: paymentIntentId,
-            updatedAt: new Date(),
           },
         }
       );
 
       if (result.matchedCount === 0) {
-        const latestBooking =
-          await findBookingById(bookingId);
+        const latestBooking = await findBookingById(bookingId);
 
         if (latestBooking?.paymentStatus !== "paid") {
-          return res.status(409).send(
-            "Booking payment status could not be updated."
-          );
+          return res.status(409).send("Booking payment status could not be updated.");
         }
       }
 
@@ -627,14 +646,11 @@ export async function handleStripeWebhook(req, res) {
         }
       );
 
-      console.log(
-        "Payment successfully completed:",
-        {
-          paymentId: String(payment._id),
-          bookingId,
-          sessionId: session.id,
-        }
-      );
+      console.log("Payment successfully completed:", {
+        paymentId: String(payment._id),
+        bookingId,
+        sessionId: session.id,
+      });
     }
 
     if (event.type === "checkout.session.expired") {
@@ -643,33 +659,22 @@ export async function handleStripeWebhook(req, res) {
       await payments.updateOne(
         {
           sessionId: session.id,
-          status: "pending",
         },
         {
           $set: {
-            status: "expired",
-            updatedAt: new Date(),
+            status: "pending",
           },
         }
       );
 
-      console.log(
-        "Checkout Session expired:",
-        session.id
-      );
+      console.log("Checkout Session expired:", session.id);
     }
 
     return res.status(200).json({
       received: true,
     });
   } catch (error) {
-    console.error(
-      "Stripe webhook processing failed:",
-      error
-    );
-
-    return res
-      .status(500)
-      .send("Webhook processing failed.");
+    console.error("Stripe webhook processing failed:", error);
+    return res.status(500).send("Webhook processing failed.");
   }
 }

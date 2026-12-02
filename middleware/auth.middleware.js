@@ -1,4 +1,3 @@
-
 import { ObjectId } from "mongodb";
 import { fromNodeHeaders } from "better-auth/node";
 import { createRemoteJWKSet, jwtVerify } from "jose";
@@ -7,8 +6,7 @@ import { getDatabase } from "../config/db.js";
 import { sendError } from "../utils/response.js";
 
 const authBaseUrl =
-  process.env.BETTER_AUTH_URL ||
-  "http://localhost:5000";
+  process.env.BETTER_AUTH_URL || "http://localhost:5000";
 
 const jwksUrl = new URL("/api/auth/jwks", authBaseUrl);
 
@@ -32,6 +30,7 @@ async function verifyBearerJwt(authHeader) {
       id: String(id),
       name: payload.name ? String(payload.name) : "",
       email: payload.email ? String(payload.email) : "",
+      role: payload.role ?? "customer",
     };
   } catch {
     return null;
@@ -60,10 +59,8 @@ async function getCurrentUser(userId) {
   };
 }
 
-export function requireAuthUser(
-  role,
-  denialMessage = "Sign in to continue.",
-) {
+// Authorize based on role
+export function requireAuthUser(role, denialMessage = "Sign in to continue.") {
   return async (req, res, next) => {
     try {
       let userIdentity = await verifyBearerJwt(
@@ -109,16 +106,15 @@ export function requireAuthUser(
   };
 }
 
+// Resource ownership check
 export function requireSameOrigin(req, res, next) {
   const originHeader = req.headers.origin;
   const forwardedHost = req.headers["x-forwarded-host"];
-
   const host = Array.isArray(forwardedHost)
     ? forwardedHost[0]
     : forwardedHost || req.headers.host;
 
   const forwardedProtocol = req.headers["x-forwarded-proto"];
-
   const protocol = Array.isArray(forwardedProtocol)
     ? forwardedProtocol[0]
     : forwardedProtocol || req.protocol;
@@ -131,8 +127,7 @@ export function requireSameOrigin(req, res, next) {
     const origin = new URL(originHeader);
 
     if (
-      origin.host !== host ||
-      origin.protocol !== `${protocol}:`
+      origin.host !== host || origin.protocol !== `${protocol}:`
     ) {
       return sendError(res, "Request origin is not allowed.", 403);
     }
@@ -143,10 +138,164 @@ export function requireSameOrigin(req, res, next) {
   return next();
 }
 
-export function enforcePublicAuthRules(req, res, next) {
+// Middleware: verifyToken (401 if missing/invalid)
+export function verifyToken() {
+  return async (req, res, next) => {
+    try {
+      let userIdentity = await verifyBearerJwt(
+        req.headers.authorization,
+      );
+
+      if (!userIdentity) {
+        const session = await auth.api.getSession({
+          headers: fromNodeHeaders(req.headers),
+          query: { disableCookieCache: true },
+        });
+
+        if (session?.user) {
+          userIdentity = {
+            id: String(session.user.id),
+            name: session.user.name ?? "",
+            email: session.user.email ?? "",
+          };
+        }
+      }
+
+      if (!userIdentity) {
+        return sendError(res, "Sign in to continue.", 401);
+      }
+
+      const currentUser = await getCurrentUser(userIdentity.id);
+
+      if (!currentUser) {
+        return sendError(res, "User account no longer exists.", 401);
+      }
+
+      req.authUser = currentUser;
+      return next();
+    } catch (error) {
+      console.error("Authentication verification failed:", error);
+      return sendError(res, "Authentication verification failed.", 500);
+    }
+  };
+}
+
+// Middleware: verifyCustomer (403 if wrong role)
+export function verifyCustomer() {
+  return async (req, res, next) => {
+    await verifyToken()(req, res, async () => {
+      if (req.authUser?.role !== "customer") {
+        return sendError(res, "Access denied. Customer role required.", 403);
+      }
+      next();
+    });
+  };
+}
+
+// Middleware: verifyTechnician (403 if wrong role)
+export function verifyTechnician() {
+  return async (req, res, next) => {
+    await verifyToken()(req, res, async () => {
+      if (req.authUser?.role !== "technician") {
+        return sendError(res, "Access denied. Technician role required.", 403);
+      }
+      next();
+    });
+  };
+}
+
+// Middleware: verifyAdmin (403 if wrong role)
+export function verifyAdmin() {
+  return async (req, res, next) => {
+    await verifyToken()(req, res, async () => {
+      if (req.authUser?.role !== "admin") {
+        return sendError(res, "Access denied. Admin role required.", 403);
+      }
+      next();
+    });
+  };
+}
+
+// Resource ownership verification for bookings
+function isCustomerOwner(booking, user) {
+  return (
+    (Boolean(user.email) && booking.customerEmail === user.email) ||
+    (Boolean(user.id) && booking.customerId === user.id)
+  );
+}
+
+function isAssignedTechnician(booking, user) {
+  return (
+    (Boolean(user.email) && booking.technicianEmail === user.email) ||
+    (Boolean(user.id) && booking.technicianId === user.id)
+  );
+}
+
+// Middleware: verifyResourceOwner (checks if user owns the booking being accessed)
+export function verifyResourceOwner() {
+  return async (req, res, next) => {
+    // Only apply to booking-related routes with an ID
+    if (!req.params.id) return next();
+
+    try {
+      const booking = await getDatabase()
+        .collection("bookings")
+        .findOne({
+          $or: [
+            { id: req.params.id },
+            { _id: new ObjectId(req.params.id) },
+          ],
+        });
+
+      if (!booking) return sendError(res, "Booking not found.", 404);
+
+      const user = req.authUser;
+
+      // Admin can access any booking
+      if (user.role === "admin") {
+        req.booking = booking;
+        return next();
+      }
+
+      // Check if customer owner or assigned technician
+      const isOwner = isCustomerOwner(booking, user);
+      const isTechnician = isAssignedTechnician(booking, user);
+
+      if (isOwner || isTechnician) {
+        req.booking = booking;
+        return next();
+      }
+
+      return sendError(res, "Booking not found.", 404);
+    } catch (error) {
+      console.error("Resource ownership verification failed:", error);
+      return sendError(res, "Failed to verify booking ownership.", 500);
+    }
+  };
+}
+
+// Middleware: prevent technicians from booking their own service
+export function preventTechnicianBooking() {
+  return async (req, res, next) => {
+    if (req.authUser?.role === "technician") {
+      return sendError(res, "Technicians cannot book their own services.", 403);
+    }
+    next();
+  };
+}
+
+// Public auth rules - without regex complexity
+function enforcePublicAuthRules(req, res, next) {
   if (req.method !== "POST") return next();
 
-  const path = req.originalUrl.split("?")[0].replace(/\/+$/, "");
+  // Get path without query string, simple approach
+  let path = req.originalUrl.split("?")[0];
+
+  // Remove trailing slash if present
+  if (path.length > 1 && path.endsWith("/")) {
+    path = path.slice(0, -1);
+  }
+
   const body = req.body;
 
   if (
@@ -157,7 +306,9 @@ export function enforcePublicAuthRules(req, res, next) {
     return next();
   }
 
-  if (path.endsWith("/update-user") && "role" in body) {
+  if (
+    path.endsWith("/update-user") && "role" in body
+  ) {
     return res.status(403).json({
       message: "Account roles cannot be changed through public profile updates.",
     });
@@ -176,3 +327,5 @@ export function enforcePublicAuthRules(req, res, next) {
 
   return next();
 }
+
+// Export all functions for use in routes
