@@ -5,6 +5,20 @@ import { requireAuthUser, requireSameOrigin } from "../middleware/auth.middlewar
 const router = Router();
 
 router.get(
+  "/api/users/profile",
+  requireSameOrigin,
+  requireAuthUser(undefined, "Sign in to view your profile."),
+  getProfile,
+);
+
+router.patch(
+  "/api/users/profile",
+  requireSameOrigin,
+  requireAuthUser(undefined, "Sign in to update your profile."),
+  updateProfile,
+);
+
+router.get(
   "/api/dashboard/profile",
   requireSameOrigin,
   requireAuthUser(undefined, "Sign in to view your profile."),

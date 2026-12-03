@@ -34,11 +34,57 @@ export const auth = betterAuth({
         input: true,
         returned: true,
       },
+      phone: {
+        type: "string",
+        required: false,
+        defaultValue: "",
+        input: true,
+        returned: true,
+      },
+      area: {
+        type: "string",
+        required: false,
+        defaultValue: "",
+        input: true,
+        returned: true,
+      },
+      bio: {
+        type: "string",
+        required: false,
+        defaultValue: "",
+        input: true,
+        returned: true,
+      },
+    },
+  },
+
+  databaseHooks: {
+    user: {
+      create: {
+        before: async (user) => {
+          // Public registration may only create customer/technician accounts.
+          const requestedRole =
+            typeof user.role === "string" ? user.role : "customer";
+          const role =
+            requestedRole === "technician" ? "technician" : "customer";
+
+          return {
+            data: {
+              ...user,
+              role,
+              phone: typeof user.phone === "string" ? user.phone : "",
+              area: typeof user.area === "string" ? user.area : "",
+              bio: typeof user.bio === "string" ? user.bio : "",
+            },
+          };
+        },
+      },
     },
   },
 
   emailAndPassword: {
     enabled: true,
+    minPasswordLength: 6,
   },
 
   plugins: [

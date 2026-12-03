@@ -56,6 +56,10 @@ async function getCurrentUser(userId) {
     name: record.name ?? "",
     email: record.email ?? "",
     role: record.role ?? "customer",
+    phone: record.phone ?? "",
+    area: record.area ?? "",
+    bio: record.bio ?? "",
+    image: record.image ?? null,
   };
 }
 
@@ -220,14 +224,18 @@ export function verifyAdmin() {
 function isCustomerOwner(booking, user) {
   return (
     (Boolean(user.email) && booking.customerEmail === user.email) ||
-    (Boolean(user.id) && booking.customerId === user.id)
+    (Boolean(user.id) &&
+      booking.customerId !== undefined &&
+      String(booking.customerId) === String(user.id))
   );
 }
 
 function isAssignedTechnician(booking, user) {
   return (
     (Boolean(user.email) && booking.technicianEmail === user.email) ||
-    (Boolean(user.id) && booking.technicianId === user.id)
+    (Boolean(user.id) &&
+      booking.technicianId !== undefined &&
+      String(booking.technicianId) === String(user.id))
   );
 }
 
@@ -238,14 +246,16 @@ export function verifyResourceOwner() {
     if (!req.params.id) return next();
 
     try {
+      const id = req.params.id;
+      const lookup = [{ id }];
+
+      if (ObjectId.isValid(id)) {
+        lookup.push({ _id: new ObjectId(id) });
+      }
+
       const booking = await getDatabase()
         .collection("bookings")
-        .findOne({
-          $or: [
-            { id: req.params.id },
-            { _id: new ObjectId(req.params.id) },
-          ],
-        });
+        .findOne({ $or: lookup });
 
       if (!booking) return sendError(res, "Booking not found.", 404);
 
@@ -320,9 +330,9 @@ export function enforcePublicAuthRules(req, res, next) {
     body.role !== "customer" &&
     body.role !== "technician"
   ) {
-    return res.status(403).json({
-      message: "Public registration is limited to customer and technician accounts.",
-    });
+    // Invalid/privileged role values are downgraded to customer instead of
+    // being persisted. Admin accounts are created by seeding only.
+    body.role = "customer";
   }
 
   return next();
