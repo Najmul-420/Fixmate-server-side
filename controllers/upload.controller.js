@@ -1,11 +1,16 @@
 import { sendError } from "../utils/response.js";
 import { uploadImageBuffer } from "../config/cloudinary.js";
+import {
+  isImgBBConfigured,
+  uploadImageBufferToImgBB,
+} from "../config/imgbb.js";
 import { MAX_PROFILE_IMAGE_BYTES } from "../middleware/upload.middleware.js";
 
 // POST /api/upload/profile-image
-// Accepts multipart/form-data with a single "image" file and uploads it to
-// Cloudinary through a server-side signed upload. No login is required so
-// users can attach a photo before signing up.
+// Accepts multipart/form-data with a single "image" file. Images are uploaded
+// to ImgBB (the assignment's required provider). Cloudinary remains a
+// fallback only when IMGBB_API_KEY is not configured, so existing deployments
+// keep working until the key is added.
 export async function uploadProfileImage(req, res) {
   const file = req.file;
 
@@ -18,10 +23,15 @@ export async function uploadProfileImage(req, res) {
   }
 
   try {
-    const result = await uploadImageBuffer(file.buffer);
+    const result = isImgBBConfigured()
+      ? await uploadImageBufferToImgBB(file.buffer, {
+          name: `fixmate-${Date.now()}`,
+        })
+      : await uploadImageBuffer(file.buffer);
 
     return res.status(200).json({
       success: true,
+      provider: result.provider ?? "cloudinary",
       secure_url: result.secure_url,
     });
   } catch (error) {
