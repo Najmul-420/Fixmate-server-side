@@ -1,532 +1,635 @@
-import mongoose from "mongoose";
+/**
+ * FixMate database seed.
+ *
+ * Accounts are created through Better Auth's email/password sign-up so the
+ * credential hashes match what the live sign-in endpoint expects. Roles are
+ * applied afterwards because public registration deliberately cannot create
+ * administrators.
+ *
+ * Run with: node seed.js
+ */
 import dotenv from "dotenv";
-import { mongoClient } from "./config/db.js";
+import { randomUUID } from "node:crypto";
 
 dotenv.config();
 
-const MONGODB_URI = process.env.MONGODB_URI;
-
-if (!MONGODB_URI) {
+if (!process.env.MONGODB_URI) {
   console.error("❌ MONGODB_URI is not defined in .env");
   process.exit(1);
 }
 
-mongoose.connect(MONGODB_URI).then(() => {
-  console.log("✅ Connected to MongoDB");
-}).catch(err => {
-  console.error("❌ MongoDB connection error:", err);
-  process.exit(1);
+const { connectToMongoDB, getDatabase } = await import("./config/db.js");
+const { auth } = await import("./config/auth.js");
+const { hashPassword } = await import("better-auth/crypto");
+
+await connectToMongoDB();
+
+const db = getDatabase();
+const usersCollection = db.collection("user");
+const accountsCollection = db.collection("account");
+const sessionsCollection = db.collection("session");
+const servicesCollection = db.collection("services");
+const bookingsCollection = db.collection("bookings");
+const paymentsCollection = db.collection("payments");
+
+const categoryImages = {
+  Smartphone:
+    "https://images.unsplash.com/photo-1511707171634-5f897ff02aa9?auto=format&fit=crop&w=1200&q=80",
+  "Laptop & PC":
+    "https://images.unsplash.com/photo-1496181133206-80ce9b88a853?auto=format&fit=crop&w=1200&q=80",
+  AC: "https://images.unsplash.com/photo-1631545806609-24b0c0f52d1c?auto=format&fit=crop&w=1200&q=80",
+  Refrigerator:
+    "https://images.unsplash.com/photo-1584568694244-14fbdf83bd30?auto=format&fit=crop&w=1200&q=80",
+  TV: "https://images.unsplash.com/photo-1593359677879-a4bb92f829d1?auto=format&fit=crop&w=1200&q=80",
+  "Washing Machine":
+    "https://images.unsplash.com/photo-1626806787461-102c1bfaaea1?auto=format&fit=crop&w=1200&q=80",
+  Electrical:
+    "https://images.unsplash.com/photo-1621905251189-08b45d6a269e?auto=format&fit=crop&w=1200&q=80",
+};
+
+const seedAccounts = [
+  {
+    name: "Admin User",
+    email: "admin@fixmate.com",
+    password: "Admin123",
+    role: "admin",
+    phone: "+8801700000000",
+    area: "Dhaka",
+    bio: "FixMate platform administrator.",
+  },
+  {
+    name: "Rahim Ahmed",
+    email: "tech1@fixmate.com",
+    password: "Tech1234",
+    role: "technician",
+    phone: "+8801700000001",
+    area: "Dhaka",
+    bio: "Smartphone and laptop repair specialist with 8 years of experience.",
+  },
+  {
+    name: "Karim Islam",
+    email: "tech2@fixmate.com",
+    password: "Tech1234",
+    role: "technician",
+    phone: "+8801700000002",
+    area: "Chittagong",
+    bio: "AC, refrigeration, and home appliance expert.",
+  },
+  {
+    name: "Alamin Hasan",
+    email: "customer1@fixmate.com",
+    password: "Customer123",
+    role: "customer",
+    phone: "+8801700000010",
+    area: "Dhaka",
+    bio: "FixMate customer demo account.",
+  },
+  {
+    name: "Sadia Akter",
+    email: "customer2@fixmate.com",
+    password: "Customer123",
+    role: "customer",
+    phone: "+8801700000011",
+    area: "Chittagong",
+    bio: "FixMate customer demo account.",
+  },
+  {
+    name: "Munir Hossain",
+    email: "customer3@fixmate.com",
+    password: "Customer123",
+    role: "customer",
+    phone: "+8801700000012",
+    area: "Khulna",
+    bio: "FixMate customer demo account.",
+  },
+];
+
+async function findUser(email) {
+  return usersCollection.findOne({ email });
+}
+
+async function removeBrokenAccount(user) {
+  // Older seeds wrote plaintext passwords straight into the user document,
+  // which Better Auth cannot authenticate. Remove those records so they can be
+  // recreated through the real sign-up flow.
+  await sessionsCollection.deleteMany({ userId: user.id });
+  await accountsCollection.deleteMany({ userId: user.id });
+  await usersCollection.deleteOne({ _id: user._id });
+}
+
+async function ensureCredentialAccount(user, email, password) {
+  const account = await accountsCollection.findOne({
+    userId: user.id,
+    providerId: "credential",
+  });
+
+  if (account) {
+    // Keep the documented demo password working even on an existing database.
+    await accountsCollection.updateOne(
+      { _id: account._id },
+      {
+        $set: {
+          password: await hashPassword(password),
+          updatedAt: new Date(),
+        },
+      },
+    );
+    return;
+  }
+
+  await accountsCollection.insertOne({
+    id: randomUUID(),
+    accountId: String(user.id),
+    providerId: "credential",
+    userId: String(user.id),
+    password: await hashPassword(password),
+    createdAt: new Date(),
+    updatedAt: new Date(),
+  });
+}
+
+async function ensureAccount(account) {
+  let user = await findUser(account.email);
+
+  if (user) {
+    const credential = await accountsCollection.findOne({
+      userId: user.id,
+      providerId: "credential",
+    });
+
+    if (!credential) {
+      await removeBrokenAccount(user);
+      user = null;
+    }
+  }
+
+  if (!user) {
+    await auth.api.signUpEmail({
+      body: {
+        name: account.name,
+        email: account.email,
+        password: account.password,
+        // Better Auth's sign-up hook only allows customer/technician; an admin
+        // role is promoted below with a direct database update.
+        role: account.role === "technician" ? "technician" : "customer",
+        phone: account.phone,
+        area: account.area,
+        bio: account.bio,
+      },
+    });
+
+    user = await findUser(account.email);
+    if (!user) {
+      throw new Error(`Sign-up succeeded but ${account.email} was not found.`);
+    }
+
+    console.log(`✅ Account created: ${account.email}`);
+  } else {
+    console.log(`ℹ️ Account already exists: ${account.email}`);
+  }
+
+  await ensureCredentialAccount(user, account.email, account.password);
+
+  await usersCollection.updateOne(
+    { _id: user._id },
+    {
+      $set: {
+        role: account.role,
+        name: account.name,
+        phone: account.phone,
+        area: account.area,
+        bio: account.bio,
+        emailVerified: true,
+        updatedAt: new Date(),
+      },
+    },
+  );
+
+  return { ...user, ...account, id: String(user.id) };
+}
+
+const seededUsers = {};
+for (const account of seedAccounts) {
+  seededUsers[account.email] = await ensureAccount(account);
+}
+
+const pendingTitles = new Set(["Smart TV OS Update", "Power Outlet Installation"]);
+
+const servicesData = [
+  {
+    title: "iPhone Screen Replacement",
+    category: "Smartphone",
+    description:
+      "Replace a cracked screen and digitizer for iPhone models with original-quality parts and a 30-day warranty.",
+    basePrice: 2500,
+    estimatedDuration: "1 hour",
+    serviceMode: "Home Visit",
+    serviceArea: "Dhaka",
+    technicianName: "Rahim Ahmed",
+    technicianEmail: "tech1@fixmate.com",
+  },
+  {
+    title: "Laptop Keyboard Replacement",
+    category: "Laptop & PC",
+    description:
+      "Replace a damaged laptop keyboard, including keycaps and backlight, with a tested replacement part.",
+    basePrice: 3500,
+    estimatedDuration: "2 hours",
+    serviceMode: "Shop Drop-off",
+    serviceArea: "Dhaka",
+    technicianName: "Rahim Ahmed",
+    technicianEmail: "tech1@fixmate.com",
+  },
+  {
+    title: "AC Not Cooling - Diagnosis & Service",
+    category: "AC",
+    description:
+      "Diagnose and repair AC cooling problems, including gas refills, filter cleaning, and compressor checks.",
+    basePrice: 4000,
+    estimatedDuration: "2 hours",
+    serviceMode: "Home Visit",
+    serviceArea: "Dhaka",
+    technicianName: "Karim Islam",
+    technicianEmail: "tech2@fixmate.com",
+  },
+  {
+    title: "Refrigerator Not Cooling",
+    category: "Refrigerator",
+    description:
+      "Fix refrigerator cooling issues with compressor, thermostat, or gas-leak diagnostics and repair.",
+    basePrice: 4500,
+    estimatedDuration: "3 hours",
+    serviceMode: "Home Visit",
+    serviceArea: "Dhaka",
+    technicianName: "Karim Islam",
+    technicianEmail: "tech2@fixmate.com",
+  },
+  {
+    title: "TV Screen Repair",
+    category: "TV",
+    description:
+      "Repair vertical or horizontal lines, backlight failures, and panel issues on LED and LCD televisions.",
+    basePrice: 3000,
+    estimatedDuration: "2 hours",
+    serviceMode: "Shop Drop-off",
+    serviceArea: "Dhaka",
+    technicianName: "Rahim Ahmed",
+    technicianEmail: "tech1@fixmate.com",
+  },
+  {
+    title: "Washing Machine Not Draining",
+    category: "Washing Machine",
+    description:
+      "Clear drain blockages or replace the drain pump so your washing machine drains and spins normally.",
+    basePrice: 3500,
+    estimatedDuration: "2 hours",
+    serviceMode: "Home Visit",
+    serviceArea: "Dhaka",
+    technicianName: "Karim Islam",
+    technicianEmail: "tech2@fixmate.com",
+  },
+  {
+    title: "Electrical Short Circuit Fix",
+    category: "Electrical",
+    description:
+      "Diagnose and repair short circuits and faulty home wiring safely, including breaker and outlet checks.",
+    basePrice: 2000,
+    estimatedDuration: "1.5 hours",
+    serviceMode: "Home Visit",
+    serviceArea: "Dhaka",
+    technicianName: "Rahim Ahmed",
+    technicianEmail: "tech1@fixmate.com",
+  },
+  {
+    title: "Samsung Battery Replacement",
+    category: "Smartphone",
+    description:
+      "Replace a degraded Samsung smartphone battery with a tested cell and verify charging performance.",
+    basePrice: 2000,
+    estimatedDuration: "45 minutes",
+    serviceMode: "Home Visit",
+    serviceArea: "Chittagong",
+    technicianName: "Karim Islam",
+    technicianEmail: "tech2@fixmate.com",
+  },
+  {
+    title: "PC Motherboard Diagnosis",
+    category: "Laptop & PC",
+    description:
+      "Diagnose motherboard and power failures, identify faulty components, and recommend the best repair path.",
+    basePrice: 3000,
+    estimatedDuration: "3 hours",
+    serviceMode: "Shop Drop-off",
+    serviceArea: "Chittagong",
+    technicianName: "Karim Islam",
+    technicianEmail: "tech2@fixmate.com",
+  },
+  {
+    title: "AC Remote Control Repair",
+    category: "AC",
+    description:
+      "Fix or replace an AC remote control and receiver board, including pairing and function testing.",
+    basePrice: 1500,
+    estimatedDuration: "1 hour",
+    serviceMode: "Shop Drop-off",
+    serviceArea: "Khulna",
+    technicianName: "Rahim Ahmed",
+    technicianEmail: "tech1@fixmate.com",
+  },
+  {
+    title: "Refrigerator Ice Maker Fix",
+    category: "Refrigerator",
+    description:
+      "Repair ice makers that stop producing ice or leak water, including valve and line inspections.",
+    basePrice: 3500,
+    estimatedDuration: "2 hours",
+    serviceMode: "Home Visit",
+    serviceArea: "Khulna",
+    technicianName: "Karim Islam",
+    technicianEmail: "tech2@fixmate.com",
+  },
+  {
+    title: "Smart TV OS Update",
+    category: "TV",
+    description:
+      "Update a Smart TV operating system, reinstall streaming apps, and tune network and picture settings.",
+    basePrice: 2500,
+    estimatedDuration: "1.5 hours",
+    serviceMode: "Home Visit",
+    serviceArea: "Dhaka",
+    technicianName: "Rahim Ahmed",
+    technicianEmail: "tech1@fixmate.com",
+  },
+  {
+    title: "Washing Machine Motor Replacement",
+    category: "Washing Machine",
+    description:
+      "Replace a faulty washing machine motor and verify drum rotation, drainage, and spin cycles.",
+    basePrice: 5000,
+    estimatedDuration: "3 hours",
+    serviceMode: "Shop Drop-off",
+    serviceArea: "Dhaka",
+    technicianName: "Karim Islam",
+    technicianEmail: "tech2@fixmate.com",
+  },
+  {
+    title: "Power Outlet Installation",
+    category: "Electrical",
+    description:
+      "Install a new power outlet and fix related wiring issues with proper safety testing.",
+    basePrice: 2500,
+    estimatedDuration: "2 hours",
+    serviceMode: "Home Visit",
+    serviceArea: "Chittagong",
+    technicianName: "Rahim Ahmed",
+    technicianEmail: "tech1@fixmate.com",
+  },
+];
+
+const now = new Date();
+
+for (const [index, service] of servicesData.entries()) {
+  const exists = await servicesCollection.findOne({
+    title: service.title,
+    technicianEmail: service.technicianEmail,
+  });
+
+  if (exists) {
+    console.log(`ℹ️ Service already exists: ${service.title}`);
+    continue;
+  }
+
+  const approvalStatus = pendingTitles.has(service.title)
+    ? "pending"
+    : "approved";
+
+  await servicesCollection.insertOne({
+    ...service,
+    image: categoryImages[service.category] || categoryImages.Smartphone,
+    approvalStatus,
+    isAvailable: true,
+    createdAt: new Date(now.getTime() - index * 60_000),
+    updatedAt: new Date(now.getTime() - index * 60_000),
+  });
+
+  console.log(`✅ Service created (${approvalStatus}): ${service.title}`);
+}
+
+const approvedServices = await servicesCollection
+  .find({ approvalStatus: "approved", isAvailable: true })
+  .sort({ createdAt: -1 })
+  .limit(10)
+  .toArray();
+
+function serviceId(service) {
+  return String(service.id || service._id);
+}
+
+async function createBooking({
+  service,
+  customerEmail,
+  status,
+  finalAmount = null,
+  paymentStatus = "unpaid",
+  address,
+  preferredDate,
+  problemDescription,
+  history,
+}) {
+  if (!service) {
+    console.warn("⚠️ Skipping booking because its service is missing.");
+    return null;
+  }
+
+  const customer = seededUsers[customerEmail];
+  const id = serviceId(service);
+
+  const exists = await bookingsCollection.findOne({
+    serviceId: id,
+    customerEmail,
+  });
+
+  if (exists) {
+    console.log(`ℹ️ Booking already exists: ${service.title} / ${customerEmail}`);
+    return exists;
+  }
+
+  const statusHistory = history.map((entry) => ({
+    status: entry,
+    changedAt: new Date(),
+  }));
+
+  const booking = {
+    serviceId: id,
+    serviceTitle: service.title,
+    serviceImage: service.image || "",
+    category: service.category,
+    basePrice: service.basePrice,
+    technicianName: service.technicianName,
+    technicianEmail: service.technicianEmail,
+    customerName: customer?.name || customerEmail,
+    customerEmail,
+    customerPhone: customer?.phone || "",
+    address,
+    preferredDate,
+    problemDescription,
+    status,
+    finalAmount,
+    paymentStatus,
+    statusHistory,
+    createdAt: new Date(now.getTime() - Math.random() * 86_400_000 * 5),
+    updatedAt: new Date(),
+  };
+
+  const result = await bookingsCollection.insertOne(booking);
+  console.log(`✅ Booking created (${status}): ${service.title}`);
+  return { ...booking, _id: result.insertedId, id: String(result.insertedId) };
+}
+
+const requestedBooking = await createBooking({
+  service: approvedServices[0],
+  customerEmail: "customer1@fixmate.com",
+  status: "requested",
+  address: "House 10, Road 5, Dhanmondi, Dhaka",
+  preferredDate: "2026-12-15",
+  problemDescription:
+    "My iPhone screen is cracked and the touch is not responding. I need an urgent replacement.",
+  history: ["requested"],
 });
 
-// Wait for connection
-setTimeout(async () => {
-  const db = mongoClient.db("fixmate");
-  const usersCollection = db.collection("user");
-  const servicesCollection = db.collection("services");
-  const bookingsCollection = db.collection("bookings");
-  const paymentsCollection = db.collection("payments");
+await createBooking({
+  service: approvedServices[1],
+  customerEmail: "customer2@fixmate.com",
+  status: "accepted",
+  finalAmount: approvedServices[1]?.basePrice ?? null,
+  address: "Flat 5, Block A, Agrabad, Chittagong",
+  preferredDate: "2026-12-18",
+  problemDescription:
+    "Several laptop keyboard keys stopped working. I need a replacement keyboard.",
+  history: ["requested", "accepted"],
+});
 
-  try {
-    // 1. Create admin user (force 'customer' if anything other than 'customer' or 'technician' is passed)
-    const adminExists = await usersCollection.findOne({ role: "admin" });
-    if (!adminExists) {
-      await usersCollection.insertOne({
-        name: "Admin User",
-        email: "admin@fixmate.com",
-        password: "admin123", // BetterAuth will hash this
-        role: "admin",
-        phone: "+8801700000000",
-        area: "Dhaka",
-        bio: "FixMate Administrator",
-        plan: "free",
-      });
-      console.log("✅ Admin user created: admin@fixmate.com");
-    } else {
-      console.log("ℹ️ Admin user already exists");
-    }
+await createBooking({
+  service: approvedServices[2],
+  customerEmail: "customer3@fixmate.com",
+  status: "rejected",
+  address: "House 20, Road 3, Khalishpur, Khulna",
+  preferredDate: "2026-12-20",
+  problemDescription:
+    "The AC is not cooling at all. I think it needs a gas refill and a compressor check.",
+  history: ["requested", "rejected"],
+});
 
-    // 2. Create technician accounts (at least 2)
-    const technicianEmails = [
-      "tech1@fixmate.com",
-      "tech2@fixmate.com",
-    ];
+await createBooking({
+  service: approvedServices[3],
+  customerEmail: "customer1@fixmate.com",
+  status: "in-progress",
+  finalAmount: approvedServices[3]?.basePrice ?? null,
+  address: "House 10, Road 5, Dhanmondi, Dhaka",
+  preferredDate: "2026-12-10",
+  problemDescription:
+    "The refrigerator is not cooling and food is spoiling. Please check the compressor.",
+  history: ["requested", "accepted", "in-progress"],
+});
 
-    for (const email of technicianEmails) {
-      const exists = await usersCollection.findOne({ email });
-      if (!exists) {
-        await usersCollection.insertOne({
-          name: email === "tech1@fixmate.com" ? "Rahim Ahmed" : "Karim Islam",
-          email,
-          password: "tech123",
-          role: "technician",
-          phone: email === "tech1@fixmate.com" ? "+8801700000001" : "+8801700000002",
-          area: email === "tech1@fixmate.com" ? "Dhaka" : "Chittagong",
-          bio: email === "tech1@fixmate.com" ? "Smartphone & Laptop specialist" : "AC & Refrigeration expert",
-          plan: "free",
-        });
-        console.log(`✅ Technician created: ${email}`);
-      } else {
-        console.log(`ℹ️ Technician already exists: ${email}`);
-      }
-    }
+const paidBooking = await createBooking({
+  service: approvedServices[4],
+  customerEmail: "customer2@fixmate.com",
+  status: "completed",
+  finalAmount: approvedServices[4]?.basePrice ?? null,
+  paymentStatus: "paid",
+  address: "Flat 5, Block A, Agrabad, Chittagong",
+  preferredDate: "2026-11-28",
+  problemDescription:
+    "The TV screen shows vertical lines. The technician repaired the panel.",
+  history: ["requested", "accepted", "in-progress", "completed"],
+});
 
-    // 3. Create customer test accounts
-    const customerEmails = [
-      "customer1@fixmate.com",
-      "customer2@fixmate.com",
-      "customer3@fixmate.com",
-    ];
+await createBooking({
+  service: approvedServices[5],
+  customerEmail: "customer3@fixmate.com",
+  status: "cancelled",
+  address: "House 20, Road 3, Khalishpur, Khulna",
+  preferredDate: "2026-12-22",
+  problemDescription:
+    "The washing machine makes noise during the spin cycle. I cancelled because I am travelling.",
+  history: ["requested", "cancelled"],
+});
 
-    for (const email of customerEmails) {
-      const exists = await usersCollection.findOne({ email });
-      if (!exists) {
-        await usersCollection.insertOne({
-          name: email === "customer1@fixmate.com" ? "Alamin Hasan" : email === "customer2@fixmate.com" ? "Sadia Akter" : "Munir Hossain",
-          email,
-          password: "customer123",
-          role: "customer",
-          phone: email === "customer1@fixmate.com" ? "+8801700000010" : email === "customer2@fixmate.com" ? "+8801700000011" : "+8801700000012",
-          area: email === "customer1@fixmate.com" ? "Dhaka" : email === "customer2@fixmate.com" ? "Chittagong" : "Khulna",
-          bio: email === "customer1@fixmate.com" ? "Love my iPhone" : email === "customer2@fixmate.com" ? "AC not cooling" : "Washing machine error",
-          plan: "free",
-        });
-        console.log(`✅ Customer created: ${email}`);
-      } else {
-        console.log(`ℹ️ Customer already exists: ${email}`);
-      }
-    }
+await createBooking({
+  service: approvedServices[6],
+  customerEmail: "customer1@fixmate.com",
+  status: "completed",
+  finalAmount: approvedServices[6]?.basePrice ?? null,
+  paymentStatus: "unpaid",
+  address: "House 10, Road 5, Dhanmondi, Dhaka",
+  preferredDate: "2026-11-25",
+  problemDescription:
+    "A short circuit tripped the breaker. The technician fixed the wiring.",
+  history: ["requested", "accepted", "in-progress", "completed"],
+});
 
-    // 4. Create 12+ approved services across all 7 categories
-    const servicesData = [
-      // Smartphone (1)
-      {
-        title: "iPhone Screen Replacement",
-        category: "Smartphone",
-        description: "Replace cracked screen and digitizer for iPhone models.",
-        basePrice: 2500,
-        estimatedDuration: "1 hour",
-        serviceMode: "Home Visit",
-        serviceArea: "Dhaka",
-        technicianName: "Rahim Ahmed",
-        technicianEmail: "tech1@fixmate.com",
-      },
-      // Laptop & PC (1)
-      {
-        title: "Laptop Keyboard Replacement",
-        category: "Laptop & PC",
-        description: "Replace damaged keyboard on laptop, including keycap and backlight.",
-        basePrice: 3500,
-        estimatedDuration: "2 hours",
-        serviceMode: "Shop Drop-off",
-        serviceArea: "Dhaka",
-        technicianName: "Rahim Ahmed",
-        technicianEmail: "tech1@fixmate.com",
-      },
-      // AC (1)
-      {
-        title: "AC Not Cooling - Diagnosis & Service",
-        category: "AC",
-        description: "Diagnose and fix AC not cooling issue, gas refill if needed.",
-        basePrice: 4000,
-        estimatedDuration: "2 hours",
-        serviceMode: "Home Visit",
-        serviceArea: "Dhaka",
-        technicianName: "Karim Islam",
-        technicianEmail: "tech2@fixmate.com",
-      },
-      // Refrigerator (1)
-      {
-        title: "Refrigerator Not Cooling",
-        category: "Refrigerator",
-        description: "Fix refrigerator cooling issue, compressor or thermostat replacement.",
-        basePrice: 4500,
-        estimatedDuration: "3 hours",
-        serviceMode: "Home Visit",
-        serviceArea: "Dhaka",
-        technicianName: "Karim Islam",
-        technicianEmail: "tech2@fixmate.com",
-      },
-      // TV (1)
-      {
-        title: "TV Screen Repair",
-        category: "TV",
-        description: "Repair vertical/horizontal lines or backlight issues on LED TV.",
-        basePrice: 3000,
-        estimatedDuration: "2 hours",
-        serviceMode: "Shop Drop-off",
-        serviceArea: "Dhaka",
-        technicianName: "Rahim Ahmed",
-        technicianEmail: "tech1@fixmate.com",
-      },
-      // Washing Machine (1)
-      {
-        title: "Washing Machine Not Draining",
-        category: "Washing Machine",
-        description: "Clear drain blockage or replace pump for washing machine.",
-        basePrice: 3500,
-        estimatedDuration: "2 hours",
-        serviceMode: "Home Visit",
-        serviceArea: "Dhaka",
-        technicianName: "Karim Islam",
-        technicianEmail: "tech2@fixmate.com",
-      },
-      // Electrical (1)
-      {
-        title: "Electrical Short Circuit Fix",
-        category: "Electrical",
-        description: "Diagnose and fix electrical short circuit in home wiring.",
-        basePrice: 2000,
-        estimatedDuration: "1.5 hours",
-        serviceMode: "Home Visit",
-        serviceArea: "Dhaka",
-        technicianName: "Rahim Ahmed",
-        technicianEmail: "tech1@fixmate.com",
-      },
-      // Smartphone (2) - additional
-      {
-        title: "Samsung Battery Replacement",
-        category: "Smartphone",
-        description: "Replace degraded battery for Samsung smartphone models.",
-        basePrice: 2000,
-        estimatedDuration: "45 minutes",
-        serviceMode: "Home Visit",
-        serviceArea: "Chittagong",
-        technicianName: "Karim Islam",
-        technicianEmail: "tech2@fixmate.com",
-      },
-      // Laptop & PC (2)
-      {
-        title: "PC Motherboard Diagnosis",
-        category: "Laptop & PC",
-        description: "Diagnose and fix motherboard issues, including power failure.",
-        basePrice: 3000,
-        estimatedDuration: "3 hours",
-        serviceMode: "Shop Drop-off",
-        serviceArea: "Chittagong",
-        technicianName: "Karim Islam",
-        technicianEmail: "tech2@fixmate.com",
-      },
-      // AC (2)
-      {
-        title: "AC Remote Control Repair",
-        category: "AC",
-        description: "Fix or replace AC remote control and receiver board.",
-        basePrice: 1500,
-        estimatedDuration: "1 hour",
-        serviceMode: "Shop Drop-off",
-        serviceArea: "Khulna",
-        technicianName: "Rahim Ahmed",
-        technicianEmail: "tech1@fixmate.com",
-      },
-      // Refrigerator (2)
-      {
-        title: "Refrigerator Ice Maker Fix",
-        category: "Refrigerator",
-        description: "Repair ice maker not producing ice or leaking water.",
-        basePrice: 3500,
-        estimatedDuration: "2 hours",
-        serviceMode: "Home Visit",
-        serviceArea: "Khulna",
-        technicianName: "Karim Islam",
-        technicianEmail: "tech2@fixmate.com",
-      },
-      // TV (2)
-      {
-        title: "Smart TV OS Update",
-        category: "TV",
-        description: "Update Smart TV operating system and reinstall apps.",
-        basePrice: 2500,
-        estimatedDuration: "1.5 hours",
-        serviceMode: "Home Visit",
-        serviceArea: "Dhaka",
-        technicianName: "Rahim Ahmed",
-        technicianEmail: "tech1@fixmate.com",
-      },
-      // Washing Machine (2)
-      {
-        title: "Washing Machine Motor Replacement",
-        category: "Washing Machine",
-        description: "Replace faulty motor for washing machine drum rotation.",
-        basePrice: 5000,
-        estimatedDuration: "3 hours",
-        serviceMode: "Shop Drop-off",
-        serviceArea: "Dhaka",
-        technicianName: "Karim Islam",
-        technicianEmail: "tech2@fixmate.com",
-      },
-      // Electrical (2)
-      {
-        title: "Power Outlet Installation",
-        category: "Electrical",
-        description: "Install new power outlet and fix wiring issues.",
-        basePrice: 2500,
-        estimatedDuration: "2 hours",
-        serviceMode: "Home Visit",
-        serviceArea: "Chittagong",
-        technicianName: "Rahim Ahmed",
-        technicianEmail: "tech1@fixmate.com",
-      },
-    ];
+if (paidBooking) {
+  const existingPayment = await paymentsCollection.findOne({
+    bookingId: String(paidBooking._id),
+  });
 
-    // Insert services with pending approval status
-    for (const svc of servicesData) {
-      const exists = await servicesCollection.findOne({
-        title: svc.title,
-        technicianEmail: svc.technicianEmail,
-      });
-      if (!exists) {
-        await servicesCollection.insertOne({
-          ...svc,
-          approvalStatus: "pending",
-          isAvailable: true,
-          createdAt: new Date(),
+  if (!existingPayment) {
+    const paidAt = new Date(now.getTime() - 86_400_000 * 2);
+
+    await paymentsCollection.insertOne({
+      bookingId: String(paidBooking._id),
+      serviceTitle: paidBooking.serviceTitle,
+      customerId: seededUsers["customer2@fixmate.com"]?.id || "",
+      customerName: paidBooking.customerName,
+      customerEmail: paidBooking.customerEmail,
+      technicianName: paidBooking.technicianName,
+      technicianEmail: paidBooking.technicianEmail,
+      amount: Number(paidBooking.finalAmount) || 0,
+      currency: "usd",
+      transactionId: "seed_txn_paid_001",
+      paymentIntentId: "seed_pi_paid_001",
+      stripeSessionId: "seed_cs_paid_001",
+      sessionId: "seed_cs_paid_001",
+      paymentStatus: "paid",
+      status: "succeeded",
+      paidAt,
+      createdAt: paidAt,
+      updatedAt: paidAt,
+    });
+
+    await bookingsCollection.updateOne(
+      { _id: paidBooking._id },
+      {
+        $set: {
+          paymentStatus: "paid",
+          transactionId: "seed_txn_paid_001",
+          paidAt,
           updatedAt: new Date(),
-        });
-        console.log(`✅ Service created: ${svc.title} (pending approval)`);
-      } else {
-        console.log(`ℹ️ Service already exists: ${svc.title}`);
-      }
-    }
+        },
+      },
+    );
 
-    // 5. Approve some services to demonstrate the flow
-    const approvedServices = await servicesCollection.find({
-      approvalStatus: "approved",
-    }).limit(5).toArray();
-
-    console.log(`\n📊 Summary:`);
-    console.log(`   Total services: ${await servicesCollection.countDocuments({})}`);
-    console.log(`   Pending approval: ${await servicesCollection.countDocuments({ approvalStatus: "pending" })}`);
-    console.log(`   Approved: ${await servicesCollection.countDocuments({ approvalStatus: "approved" })}`);
-    console.log(`   Rejected: ${await servicesCollection.countDocuments({ approvalStatus: "rejected" })}`);
-
-    // 6. Create bookings in varied statuses
-    const allServices = await servicesCollection.find({
-      approvalStatus: "approved",
-    }).limit(8).toArray();
-
-    if (allServices.length >= 8) {
-      // Create a 'requested' booking (customer1)
-      const service1 = allServices[0];
-      const exists1 = await bookingsCollection.findOne({
-        serviceId: service1.id,
-        customerEmail: "customer1@fixmate.com",
-      });
-      if (!exists1) {
-        await bookingsCollection.insertOne({
-          serviceId: service1.id,
-          serviceTitle: service1.title,
-          serviceImage: service1.image,
-          category: service1.category,
-          basePrice: service1.basePrice,
-          technicianName: service1.technicianName,
-          technicianEmail: service1.technicianEmail,
-          customerName: "Alamin Hasan",
-          customerEmail: "customer1@fixmate.com",
-          customerPhone: "+8801700000010",
-          address: "House #10, Road #5, Dhaka",
-          preferredDate: "2024-12-20",
-          problemDescription: "iPhone screen is cracked and not responding to touch. Need urgent replacement.",
-          status: "requested",
-          finalAmount: null,
-          paymentStatus: "unpaid",
-          statusHistory: [],
-          createdAt: new Date(),
-          updatedAt: new Date(),
-        });
-        console.log(`✅ Booking created (requested): iPhone screen replacement`);
-      } else {
-        console.log(`ℹ️ Booking already exists for customer1`);
-      }
-
-      // Create an 'accepted' booking (technician1 assigned)
-      const service2 = allServices[1];
-      const exists2 = await bookingsCollection.findOne({
-        serviceId: service2.id,
-        customerEmail: "customer2@fixmate.com",
-      });
-      if (!exists2) {
-        await bookingsCollection.insertOne({
-          serviceId: service2.id,
-          serviceTitle: service2.title,
-          serviceImage: service2.image,
-          category: service2.category,
-          basePrice: service2.basePrice,
-          technicianName: service2.technicianName,
-          technicianEmail: service2.technicianEmail,
-          customerName: "Sadia Akter",
-          customerEmail: "customer2@fixmate.com",
-          customerPhone: "+8801700000011",
-          address: "Flat #5, Block A, Chittagong",
-          preferredDate: "2024-12-25",
-          problemDescription: "Laptop keyboard some keys are not working, need replacement.",
-          status: "accepted",
-          finalAmount: service2.basePrice,
-          paymentStatus: "unpaid",
-          statusHistory: [
-            { status: "requested", changedAt: new Date() },
-            { status: "accepted", changedAt: new Date() },
-          ],
-          createdAt: new Date(),
-          updatedAt: new Date(),
-        });
-        console.log(`✅ Booking created (accepted): Laptop keyboard replacement`);
-      } else {
-        console.log(`ℹ️ Booking already exists for customer2`);
-      }
-
-      // Create a 'rejected' booking
-      const service3 = allServices[2];
-      const exists3 = await bookingsCollection.findOne({
-        serviceId: service3.id,
-        customerEmail: "customer3@fixmate.com",
-      });
-      if (!exists3) {
-        await bookingsCollection.insertOne({
-          serviceId: service3.id,
-          serviceTitle: service3.title,
-          serviceImage: service3.image,
-          category: service3.category,
-          basePrice: service3.basePrice,
-          technicianName: service3.technicianName,
-          technicianEmail: service3.technicianEmail,
-          customerName: "Munir Hossain",
-          customerEmail: "customer3@fixmate.com",
-          customerPhone: "+8801700000012",
-          address: "House #20, Road #3, Khulna",
-          preferredDate: "2024-12-30",
-          problemDescription: "AC not cooling at all, need gas refill and compressor check.",
-          status: "rejected",
-          finalAmount: null,
-          paymentStatus: "unpaid",
-          statusHistory: [
-            { status: "requested", changedAt: new Date() },
-            { status: "rejected", changedAt: new Date() },
-          ],
-          createdAt: new Date(),
-          updatedAt: new Date(),
-        });
-        console.log(`✅ Booking created (rejected): AC diagnosis`);
-      } else {
-        console.log(`ℹ️ Booking already exists for customer3`);
-      }
-
-      // Create an 'in-progress' booking
-      const service4 = allServices[3];
-      const exists4 = await bookingsCollection.findOne({
-        serviceId: service4.id,
-        customerEmail: "customer1@fixmate.com",
-      });
-      if (!exists4) {
-        await bookingsCollection.insertOne({
-          serviceId: service4.id,
-          serviceTitle: service4.title,
-          serviceImage: service4.image,
-          category: service4.category,
-          basePrice: service4.basePrice,
-          technicianName: service4.technicianName,
-          technicianEmail: service4.technicianEmail,
-          customerName: "Alamin Hasan",
-          customerEmail: "customer1@fixmate.com",
-          customerPhone: "+8801700000010",
-          address: "House #10, Road #5, Dhaka",
-          preferredDate: "2024-01-15",
-          problemDescription: "Refrigerator not cooling, food getting spoilt.",
-          status: "in-progress",
-          finalAmount: service4.basePrice,
-          paymentStatus: "unpaid",
-          statusHistory: [
-            { status: "requested", changedAt: new Date() },
-            { status: "accepted", changedAt: new Date() },
-            { status: "in-progress", changedAt: new Date() },
-          ],
-          createdAt: new Date(),
-          updatedAt: new Date(),
-        });
-        console.log(`✅ Booking created (in-progress): Refrigerator repair`);
-      } else {
-        console.log(`ℹ️ Booking already exists for customer1 in-progress`);
-      }
-
-      // Create a 'completed' booking (with finalAmount > 0)
-      const service5 = allServices[4];
-      const exists5 = await bookingsCollection.findOne({
-        serviceId: service5.id,
-        customerEmail: "customer2@fixmate.com",
-      });
-      if (!exists5) {
-        await bookingsCollection.insertOne({
-          serviceId: service5.id,
-          serviceTitle: service5.title,
-          serviceImage: service5.image,
-          category: service5.category,
-          basePrice: service5.basePrice,
-          technicianName: service5.technicianName,
-          technicianEmail: service5.technicianEmail,
-          customerName: "Sadia Akter",
-          customerEmail: "customer2@fixmate.com",
-          customerPhone: "+8801700000011",
-          address: "Flat #5, Block A, Chittagong",
-          preferredDate: "2024-01-20",
-          problemDescription: "TV screen has vertical lines, need repair.",
-          status: "completed",
-          finalAmount: service5.basePrice,
-          paymentStatus: "unpaid",
-          statusHistory: [
-            { status: "requested", changedAt: new Date() },
-            { status: "accepted", changedAt: new Date() },
-            { status: "in-progress", changedAt: new Date() },
-            { status: "completed", changedAt: new Date() },
-          ],
-          createdAt: new Date(),
-          updatedAt: new Date(),
-        });
-        console.log(`✅ Booking created (completed): TV repair`);
-      } else {
-        console.log(`ℹ️ Booking already exists for customer2 completed`);
-      }
-
-      // Create a 'cancelled' booking (customer cancelled)
-      const service6 = allServices[5];
-      const exists6 = await bookingsCollection.findOne({
-        serviceId: service6.id,
-        customerEmail: "customer3@fixmate.com",
-      });
-      if (!exists6) {
-        await bookingsCollection.insertOne({
-          serviceId: service6.id,
-          serviceTitle: service6.title,
-          serviceImage: service6.image,
-          category: service6.category,
-          basePrice: service6.basePrice,
-          technicianName: service6.technicianName,
-          technicianEmail: service6.technicianEmail,
-          customerName: "Munir Hossain",
-          customerEmail: "customer3@fixmate.com",
-          customerPhone: "+8801700000012",
-          address: "House #20, Road #3, Khulna",
-          preferredDate: "2024-02-10",
-          problemDescription: "Washing machine making noise during spin cycle.",
-          status: "cancelled",
-          finalAmount: null,
-          paymentStatus: "unpaid",
-          statusHistory: [
-            { status: "requested", changedAt: new Date() },
-            { status: "cancelled", changedAt: new Date() },
-          ],
-          createdAt: new Date(),
-          updatedAt: new Date(),
-        });
-        console.log(`✅ Booking created (cancelled): Washing machine`);
-      } else {
-        console.log(`ℹ️ Booking already exists for customer3 cancelled`);
-      }
-    }
-
-    console.log("\n🌱 Database seeding completed successfully!");
-    process.exit(0);
-
-  } catch (error) {
-    console.error("❌ Seeding error:", error);
-    process.exit(1);
+    console.log("✅ Paid sample payment created");
   }
-}, 3000);
+}
+
+console.log("\n📊 Summary:");
+console.log(`   Users: ${await usersCollection.countDocuments({})}`);
+console.log(`   Services: ${await servicesCollection.countDocuments({})}`);
+console.log(
+  `   Pending approvals: ${await servicesCollection.countDocuments({ approvalStatus: "pending" })}`,
+);
+console.log(
+  `   Approved services: ${await servicesCollection.countDocuments({ approvalStatus: "approved" })}`,
+);
+console.log(`   Bookings: ${await bookingsCollection.countDocuments({})}`);
+console.log(`   Payments: ${await paymentsCollection.countDocuments({})}`);
+
+console.log("\n🔑 Demo accounts:");
+for (const account of seedAccounts) {
+  console.log(`   ${account.role.padEnd(10)} ${account.email} / ${account.password}`);
+}
+
+console.log("\n🌱 Database seeding completed successfully!");
+process.exit(0);
