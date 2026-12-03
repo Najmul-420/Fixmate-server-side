@@ -1,5 +1,6 @@
 import { ObjectId } from "mongodb";
 import { getDatabase } from "../config/db.js";
+import { toServiceRecord } from "../models/service.model.js";
 import { sendError } from "../utils/response.js";
 
 // GET /api/admin/users — admin can view all user accounts.
@@ -13,6 +14,7 @@ export async function listAdminUsers(req, res) {
           projection: {
             name: 1,
             email: 1,
+            image: 1,
             role: 1,
             phone: 1,
             area: 1,
@@ -31,6 +33,7 @@ export async function listAdminUsers(req, res) {
         id: record.id || String(record._id),
         name: record.name ?? "",
         email: record.email ?? "",
+        image: record.image ?? null,
         role: record.role ?? "customer",
         phone: record.phone ?? "",
         area: record.area ?? "",
@@ -49,15 +52,159 @@ export async function listAdminUsers(req, res) {
   }
 }
 
-// PATCH /api/admin/users/:id/role — admin changes customer/technician role.
+// GET /api/admin/services — every service, with optional ?status filter.
+export async function listAdminServices(req, res) {
+  const status = typeof req.query.status === "string" ? req.query.status : "";
+
+  if (
+    status &&
+    status !== "all" &&
+    !["pending", "approved", "rejected"].includes(status)
+  ) {
+    return sendError(res, "Unknown approval status filter.", 400);
+  }
+
+  try {
+    const filter =
+      status && status !== "all" ? { approvalStatus: status } : {};
+
+    const [records, total] = await Promise.all([
+      getDatabase()
+        .collection("services")
+        .find(filter)
+        .sort({ approvalStatus: 1, createdAt: -1, _id: -1 })
+        .limit(200)
+        .toArray(),
+      getDatabase().collection("services").countDocuments(filter),
+    ]);
+
+    return res.status(200).json({
+      data: records.map(toServiceRecord),
+      total,
+    });
+  } catch (error) {
+    console.error("Failed to list admin services.", error);
+    return sendError(res, "Service listings could not be loaded.", 500);
+  }
+}
+
+// PATCH /api/admin/services/:id/approval — approve or reject a service.
+export async function updateServiceApproval(req, res) {
+  const id = req.params.id;
+  const approvalStatus =
+    req.body?.approvalStatus ?? req.body?.status;
+
+  if (!["approved", "rejected", "pending"].includes(approvalStatus)) {
+    return sendError(
+      res,
+      "approvalStatus must be approved, rejected, or pending.",
+      400,
+    );
+  }
+
+  try {
+    const lookup = [{ id }];
+    if (ObjectId.isValid(id)) {
+      lookup.push({ _id: new ObjectId(id) });
+    }
+
+    const result = await getDatabase()
+      .collection("services")
+      .findOneAndUpdate(
+        { $or: lookup },
+        { $set: { approvalStatus, updatedAt: new Date() } },
+        { returnDocument: "after" },
+      );
+
+    const service = result?.value ?? result;
+
+    if (!service) {
+      return sendError(res, "Service not found.", 404);
+    }
+
+    return res.status(200).json({ data: toServiceRecord(service) });
+  } catch (error) {
+    console.error(`Failed to update approval for service "${id}".`, error);
+    return sendError(res, "Service approval could not be updated.", 500);
+  }
+}
+
+// GET /api/admin/stats — dashboard counters and chart series.
+export async function getAdminStats(req, res) {
+  try {
+    const database = getDatabase();
+    const [totalUsers, totalTechnicians, pendingServices, totalServices, bookings, payments] =
+      await Promise.all([
+        database.collection("user").countDocuments({}),
+        database.collection("user").countDocuments({ role: "technician" }),
+        database.collection("services").countDocuments({ approvalStatus: "pending" }),
+        database.collection("services").countDocuments({}),
+        database
+          .collection("bookings")
+          .aggregate([{ $group: { _id: "$status", count: { $sum: 1 } } }])
+          .toArray(),
+        database
+          .collection("payments")
+          .aggregate([
+            {
+              $group: {
+                _id: "$paymentStatus",
+                count: { $sum: 1 },
+                revenue: {
+                  $sum: {
+                    $cond: [
+                      { $in: ["$paymentStatus", ["paid", "succeeded"]] },
+                      { $ifNull: ["$amount", 0] },
+                      0,
+                    ],
+                  },
+                },
+              },
+            },
+          ])
+          .toArray(),
+      ]);
+
+    const bookingCounts = Object.fromEntries(
+      bookings.map((entry) => [entry._id || "unknown", entry.count]),
+    );
+    const paymentCounts = Object.fromEntries(
+      payments.map((entry) => [entry._id || "unknown", entry.count]),
+    );
+    const totalRevenue = payments.reduce(
+      (sum, entry) =>
+        entry._id === "paid" || entry._id === "succeeded"
+          ? sum + (Number(entry.revenue) || 0)
+          : sum,
+      0,
+    );
+
+    return res.status(200).json({
+      data: {
+        totalUsers,
+        totalTechnicians,
+        pendingServices,
+        totalServices,
+        totalRevenue,
+        bookingCounts,
+        paymentCounts,
+      },
+    });
+  } catch (error) {
+    console.error("Failed to load admin stats.", error);
+    return sendError(res, "Dashboard statistics could not be loaded.", 500);
+  }
+}
+
+// PATCH /api/admin/users/:id/role — admin changes any role except their own.
 export async function updateAccountRole(req, res) {
   const { id } = req.params;
   const { role } = req.body ?? {};
 
-  if (!["customer", "technician"].includes(role)) {
+  if (!["customer", "technician", "admin"].includes(role)) {
     return sendError(
       res,
-      "Role must be either customer or technician.",
+      "Role must be customer, technician, or admin.",
       400,
     );
   }
@@ -84,12 +231,8 @@ export async function updateAccountRole(req, res) {
       return sendError(res, "User account not found.", 404);
     }
 
-    if ((target.role ?? "customer") === "admin") {
-      return sendError(res, "Admin accounts cannot be changed here.", 403);
-    }
-
     const result = await users.updateOne(
-      { _id: target._id, role: { $ne: "admin" } },
+      { _id: target._id },
       {
         $set: {
           role,
@@ -260,16 +403,22 @@ export async function listAdminPayments(req, res) {
     const transactions = payments.map((payment) => {
       const bookingId = String(payment.bookingId || "");
       const booking = bookingMap.get(bookingId);
+      const paymentState =
+        payment.paymentStatus || payment.status || "unknown";
 
       return {
         id: String(payment._id),
         transactionId:
+          payment.transactionId ||
           payment.paymentIntentId ||
+          payment.stripeSessionId ||
           payment.sessionId ||
           String(payment._id),
         bookingId,
-        bookingTitle: booking?.serviceTitle || "Unavailable booking",
+        bookingTitle:
+          payment.serviceTitle || booking?.serviceTitle || "Unavailable booking",
         customerName:
+          payment.customerName ||
           booking?.customerName ||
           payment.customerEmail ||
           "Unknown customer",
@@ -277,7 +426,8 @@ export async function listAdminPayments(req, res) {
           payment.customerEmail ||
           booking?.customerEmail ||
           "",
-        technicianName: booking?.technicianName || "—",
+        technicianName:
+          payment.technicianName || booking?.technicianName || "—",
         amount: Number(payment.amount) || 0,
         currency: String(payment.currency || "usd").toUpperCase(),
         date:
@@ -290,7 +440,7 @@ export async function listAdminPayments(req, res) {
                   payment.createdAt,
               ).toISOString()
             : null,
-        status: payment.status || "unknown",
+        status: paymentState,
       };
     });
 
@@ -305,9 +455,9 @@ export async function listAdminPayments(req, res) {
     };
 
     for (const stat of statusStats) {
-      if (stat._id === "succeeded") {
-        summary.successfulTransactions = stat.count;
-        summary.totalRevenue = Number(stat.revenue) || 0;
+      if (stat._id === "succeeded" || stat._id === "paid") {
+        summary.successfulTransactions += stat.count;
+        summary.totalRevenue += Number(stat.revenue) || 0;
       }
 
       if (stat._id === "pending") {

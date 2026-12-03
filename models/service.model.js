@@ -14,21 +14,52 @@ export const serviceCategories = [
 export const serviceModes = ["Home Visit", "Shop Drop-off"];
 
 export function toServiceRecord(record) {
+  const approvalStatus = record.approvalStatus || "pending";
+  const isAvailable = record.isAvailable ?? true;
+  const basePrice = Number(record.basePrice) || 0;
+  const estimatedDuration = record.estimatedDuration || "1-2 hours";
+  const createdAt = record.createdAt || record.publishedAt || null;
+  const description = record.description || "";
+
   return {
-    id: record.id || record._id.toHexString(),
+    id:
+      record.id ||
+      (record._id && typeof record._id.toHexString === "function"
+        ? record._id.toHexString()
+        : String(record._id ?? "")),
     title: record.title || "Untitled Service",
     category: record.category || "General",
-    description: record.description || "",
-    basePrice: record.basePrice || 0,
-    estimatedDuration: record.estimatedDuration || "1-2 hours",
+    description,
+    shortDescription:
+      record.shortDescription || description.slice(0, 160),
+    basePrice,
+    estimatedDuration,
     serviceMode: record.serviceMode || "Home Visit",
     serviceArea: record.serviceArea || "",
     technicianName: record.technicianName || "",
     technicianEmail: record.technicianEmail || "",
-    approvalStatus: record.approvalStatus || "pending",
-    isAvailable: record.isAvailable ?? true,
+    approvalStatus,
+    isAvailable,
     image: record.image || "",
-    ...(record.shortDescription && { shortDescription: record.shortDescription }),
+    createdAt,
+    // Public API aliases used by the existing Next.js components.
+    price: basePrice,
+    duration: estimatedDuration,
+    status: approvalStatus,
+    available: isAvailable,
+    publishedAt: createdAt,
+    ...(record.shortDescription && {
+      shortDescription: record.shortDescription,
+    }),
+    ...(record.technicianArea !== undefined && {
+      technicianArea: record.technicianArea,
+    }),
+    ...(record.technicianBio !== undefined && {
+      technicianBio: record.technicianBio,
+    }),
+    ...(record.technicianImage !== undefined && {
+      technicianImage: record.technicianImage,
+    }),
   };
 }
 
@@ -51,6 +82,7 @@ export async function searchServices({
     match.$or = [
       { title: { $regex: search, $options: "i" } },
       { category: { $regex: search, $options: "i" } },
+      { description: { $regex: search, $options: "i" } },
     ];
   }
 
@@ -132,10 +164,10 @@ export function validateServiceInput(body) {
   const title = (body.title || "").trim();
   const category = (body.category || "").trim();
   const description = (body.description || "").trim();
-  const basePrice = body.basePrice;
-  const estimatedDuration = (body.estimatedDuration || "").trim();
+  const basePrice = Number(body.basePrice ?? body.price);
+  const estimatedDuration = (body.estimatedDuration || body.duration || "").trim();
   const serviceMode = (body.serviceMode || "").trim();
-  const serviceArea = (body.serviceArea || "").trim();
+  const serviceArea = (body.serviceArea || body.area || "").trim();
   const technicianName = (body.technicianName || "").trim();
   const technicianEmail = (body.technicianEmail || "").trim();
   const image = (body.image || "").trim();

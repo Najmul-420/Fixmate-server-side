@@ -170,17 +170,35 @@ export async function createBooking(req, res) {
 
 export async function listMyBookings(req, res) {
   try {
-    const records = await bookingsCollection()
-      .find({
-        $or: identityFilter(req.authUser, "customerEmail"),
-        status: { $ne: "cancelled" },
-      })
-      .sort({ createdAt: -1, _id: -1 })
-      .limit(100)
-      .toArray();
+    const status = typeof req.query.status === "string" ? req.query.status : "";
+
+    if (status && status !== "all" && !BOOKING_STATUSES.includes(status)) {
+      return sendError(res, "Unknown booking status filter.", 400);
+    }
+
+    const filter = {
+      $or: identityFilter(req.authUser, "customerEmail"),
+      ...(status && status !== "all" ? { status } : {}),
+    };
+
+    const [records, total] = await Promise.all([
+      bookingsCollection()
+        .find(filter)
+        .sort({ createdAt: -1, _id: -1 })
+        .limit(100)
+        .toArray(),
+      bookingsCollection().countDocuments(filter),
+    ]);
 
     return res.status(200).json({
       data: records.map(serializeBooking),
+      total,
+      pagination: {
+        page: 1,
+        limit: 100,
+        total,
+        totalPages: 1,
+      },
     });
   } catch (error) {
     console.error(`Failed to list bookings for "${req.authUser.id}".`, error);
@@ -192,13 +210,30 @@ export async function listMyBookings(req, res) {
 // GET /api/bookings/assigned — bookings assigned to this technician.
 export async function listAssignedBookings(req, res) {
   try {
-    const records = await bookingsCollection()
-      .find({ $or: identityFilter(req.authUser, "technicianEmail") })
-      .sort({ createdAt: -1, _id: -1 })
-      .limit(100)
-      .toArray();
+    const status = typeof req.query.status === "string" ? req.query.status : "";
 
-    return res.status(200).json({ data: records.map(serializeBooking) });
+    if (status && status !== "all" && !BOOKING_STATUSES.includes(status)) {
+      return sendError(res, "Unknown booking status filter.", 400);
+    }
+
+    const filter = {
+      $or: identityFilter(req.authUser, "technicianEmail"),
+      ...(status && status !== "all" ? { status } : {}),
+    };
+
+    const [records, total] = await Promise.all([
+      bookingsCollection()
+        .find(filter)
+        .sort({ createdAt: -1, _id: -1 })
+        .limit(100)
+        .toArray(),
+      bookingsCollection().countDocuments(filter),
+    ]);
+
+    return res.status(200).json({
+      data: records.map(serializeBooking),
+      total,
+    });
   } catch (error) {
     console.error(
       `Failed to list assigned bookings for "${req.authUser.id}".`,
@@ -256,6 +291,12 @@ export async function getBookingById(req, res) {
     console.error(`Failed to load booking "${req.params.id}".`, error);
     return sendError(res, "Booking details are temporarily unavailable.", 500);
   }
+}
+
+// PATCH /api/bookings/:id/cancel — owner-only cancellation alias.
+export async function cancelBooking(req, res) {
+  req.body = { status: "cancelled" };
+  return updateBookingStatus(req, res);
 }
 
 // PATCH /api/bookings/:id/status — strict, server-enforced lifecycle:

@@ -24,6 +24,9 @@ export async function getProfile(req, res) {
             email: 1,
             image: 1,
             role: 1,
+            phone: 1,
+            area: 1,
+            bio: 1,
             createdAt: 1,
             emailVerified: 1,
           },
@@ -41,6 +44,9 @@ export async function getProfile(req, res) {
         email: record.email ?? "",
         image: record.image ?? null,
         role: record.role ?? req.authUser.role,
+        phone: record.phone ?? "",
+        area: record.area ?? "",
+        bio: record.bio ?? "",
         emailVerified: record.emailVerified === true,
         createdAt:
           record.createdAt instanceof Date
@@ -87,27 +93,53 @@ export async function updateProfile(req, res) {
 
   const updateData = { name };
 
+  if (body.phone !== undefined) {
+    if (typeof body.phone !== "string" || body.phone.trim().length > 30) {
+      return sendError(res, "Phone number must be at most 30 characters.", 400);
+    }
+    updateData.phone = body.phone.trim();
+  }
+
+  if (body.area !== undefined) {
+    if (typeof body.area !== "string" || body.area.trim().length > 120) {
+      return sendError(res, "Area must be at most 120 characters.", 400);
+    }
+    updateData.area = body.area.trim();
+  }
+
+  if (body.bio !== undefined) {
+    if (typeof body.bio !== "string" || body.bio.trim().length > 500) {
+      return sendError(res, "Bio must be at most 500 characters.", 400);
+    }
+    updateData.bio = body.bio.trim();
+  }
+
   if (body.image !== undefined) {
-    if (
-      typeof body.image !== "string" ||
-      body.image.length > 2048
-    ) {
+    if (body.image !== null && typeof body.image !== "string") {
       return sendError(res, "Invalid profile image URL.", 400);
     }
 
-    try {
-      const imageUrl = new URL(body.image);
-
-      if (
-        imageUrl.protocol !== "https:" ||
-        imageUrl.hostname !== "res.cloudinary.com"
-      ) {
+    if (!body.image) {
+      updateData.image = "";
+    } else {
+      if (body.image.length > 2048) {
         return sendError(res, "Invalid profile image URL.", 400);
       }
 
-      updateData.image = imageUrl.toString();
-    } catch {
-      return sendError(res, "Invalid profile image URL.", 400);
+      try {
+        const imageUrl = new URL(body.image);
+
+        if (
+          imageUrl.protocol !== "https:" ||
+          !["i.ibb.co", "res.cloudinary.com"].includes(imageUrl.hostname)
+        ) {
+          return sendError(res, "Invalid profile image URL.", 400);
+        }
+
+        updateData.image = imageUrl.toString();
+      } catch {
+        return sendError(res, "Invalid profile image URL.", 400);
+      }
     }
   }
 
@@ -121,6 +153,9 @@ export async function updateProfile(req, res) {
       data: {
         id: req.authUser.id,
         name,
+        phone: updateData.phone ?? req.authUser.phone ?? "",
+        area: updateData.area ?? req.authUser.area ?? "",
+        bio: updateData.bio ?? req.authUser.bio ?? "",
         image: updateData.image ?? req.authUser.image ?? null,
       },
     });

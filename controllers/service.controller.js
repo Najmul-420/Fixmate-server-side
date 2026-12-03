@@ -18,12 +18,20 @@ export const serviceModes = ["Home Visit", "Shop Drop-off"];
 // GET /api/services — server-side search, filter, sort, pagination
 export async function listPublicServices(req, res) {
   try {
-    const { page, limit, search, category, serviceMode, sort } = req.query;
+    const { page, limit, search, q, category, serviceMode, sort } = req.query;
+    const searchTerm =
+      typeof search === "string" && search.trim()
+        ? search
+        : typeof q === "string" && q.trim()
+          ? q
+          : undefined;
+
+    const safeLimit = Math.min(Math.max(Number(limit) || 12, 1), 24);
 
     const result = await searchServices({
-      page: Number(page) || 1,
-      limit: Number(limit) || 10,
-      search: typeof search === "string" ? search : undefined,
+      page: Math.max(Number(page) || 1, 1),
+      limit: safeLimit,
+      search: searchTerm,
       category: typeof category === "string" ? category : undefined,
       serviceMode: typeof serviceMode === "string" ? serviceMode : undefined,
       sort: typeof sort === "string" ? sort : undefined,
@@ -50,10 +58,50 @@ export async function getPublicServiceById(req, res) {
     const service = await findBookableService(req.params.id);
     if (!service) return sendError(res, "Service not found or not available.", 404);
 
-    return res.status(200).json({ data: toServiceRecord(service) });
+    let technician = null;
+
+    if (service.technicianEmail) {
+      technician = await getDatabase()
+        .collection("user")
+        .findOne(
+          { email: service.technicianEmail },
+          { projection: { name: 1, image: 1, area: 1, bio: 1 } },
+        );
+    }
+
+    return res.status(200).json({
+      data: toServiceRecord({
+        ...service,
+        technicianName: service.technicianName || technician?.name || "",
+        technicianArea: technician?.area ?? "",
+        technicianBio: technician?.bio ?? "",
+        technicianImage: technician?.image ?? null,
+      }),
+    });
   } catch (error) {
     console.error(`Failed to load service "${req.params.id}".`, error);
     return res.status(500).json({ error: "Service details are temporarily unavailable." });
+  }
+}
+
+// GET /api/technician/services — full list (including pending/rejected) for
+// the signed-in technician.
+export async function listTechnicianServices(req, res) {
+  try {
+    const records = await getDatabase()
+      .collection("services")
+      .find({ technicianEmail: req.authUser.email })
+      .sort({ createdAt: -1, _id: -1 })
+      .limit(200)
+      .toArray();
+
+    return res.status(200).json({
+      data: records.map(toServiceRecord),
+      total: records.length,
+    });
+  } catch (error) {
+    console.error("Failed to list technician services.", error);
+    return sendError(res, "Your services could not be loaded.", 500);
   }
 }
 
@@ -68,8 +116,12 @@ export async function createTechnicianService(req, res) {
   const title = (body.title || "").trim();
   const category = (body.category || "").trim();
   const description = (body.description || "").trim();
-  const basePrice = Number(body.basePrice);
-  const estimatedDuration = (body.estimatedDuration || "").trim();
+  const basePrice = Number(body.basePrice ?? body.price);
+  const estimatedDuration = (
+    body.estimatedDuration ||
+    body.duration ||
+    ""
+  ).trim();
   const serviceMode = (body.serviceMode || "Home Visit").trim();
   const serviceArea = (body.serviceArea || "").trim();
   const image = (body.image || "").trim();
@@ -111,15 +163,27 @@ export async function updateTechnicianService(req, res) {
   // Reset approvalStatus to pending when technician edits their service
   const updateData = {
     ...(body.title && { title: body.title.trim() }),
+    ...(body.category && { category: body.category.trim() }),
     ...(body.description !== undefined && { description: body.description.trim() }),
     ...(body.basePrice !== undefined && { basePrice: Number(body.basePrice) }),
+    ...(body.price !== undefined &&
+      body.basePrice === undefined && { basePrice: Number(body.price) }),
     ...(body.estimatedDuration && { estimatedDuration: body.estimatedDuration.trim() }),
+    ...(body.duration &&
+      !body.estimatedDuration && { estimatedDuration: body.duration.trim() }),
     ...(body.serviceMode && { serviceMode: body.serviceMode.trim() }),
     ...(body.serviceArea !== undefined && { serviceArea: body.serviceArea.trim() }),
     ...(body.image && { image: body.image.trim() }),
     approvalStatus: "pending", // Reset approval on edit
     updatedAt: new Date(),
   };
+
+  if (
+    (body.basePrice !== undefined || body.price !== undefined) &&
+    (!Number.isFinite(updateData.basePrice) || updateData.basePrice <= 0)
+  ) {
+    return sendError(res, "Price must be a positive number.", 400);
+  }
 
   try {
     const lookup = [{ id }];
@@ -138,7 +202,10 @@ export async function updateTechnicianService(req, res) {
 
     const result = await getDatabase()
       .collection("services")
-      .updateOne({ $or: lookup }, { $set: updateData });
+      .updateOne(
+        { $or: lookup, technicianEmail: req.authUser.email },
+        { $set: updateData },
+      );
 
     if (result.matchedCount === 0) {
       return sendError(res, "Service not found or could not be updated.", 404);
@@ -194,5 +261,38 @@ export async function deleteTechnicianService(req, res) {
   } catch (error) {
     console.error(`Failed to delete service "${id}".`, error);
     return sendError(res, "The service could not be deleted.", 500);
+  }
+}
+
+// PATCH /api/technician/services/:id/availability — turn a listing on/off.
+export async function setTechnicianServiceAvailability(req, res) {
+  const id = req.params.id;
+  const isAvailable = req.body?.isAvailable;
+
+  if (typeof isAvailable !== "boolean") {
+    return sendError(res, "isAvailable must be a boolean.", 400);
+  }
+
+  try {
+    const lookup = [{ id }];
+    if (ObjectId.isValid(id)) {
+      lookup.push({ _id: new ObjectId(id) });
+    }
+
+    const result = await getDatabase()
+      .collection("services")
+      .updateOne(
+        { $or: lookup, technicianEmail: req.authUser.email },
+        { $set: { isAvailable, updatedAt: new Date() } },
+      );
+
+    if (result.matchedCount === 0) {
+      return sendError(res, "Service not found or you are not the owner.", 404);
+    }
+
+    return res.status(200).json({ data: { id, isAvailable } });
+  } catch (error) {
+    console.error(`Failed to toggle availability for service "${id}".`, error);
+    return sendError(res, "Availability could not be updated.", 500);
   }
 }

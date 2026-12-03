@@ -1,5 +1,6 @@
 import { Router } from "express";
 import {
+  cancelBooking,
   createBooking,
   getBookingById,
   listMyBookings,
@@ -54,6 +55,7 @@ router.get(
 // GET /api/bookings/:id -> verifyResourceOwner (participant or admin)
 router.get(
   "/api/bookings/:id",
+  verifyToken(),
   verifyResourceOwner(),
   getBookingById,
 );
@@ -65,6 +67,14 @@ router.patch(
   verifyToken(),
   verifyResourceOwner(),
   updateBookingStatus,
+);
+
+// PATCH /api/bookings/:id/cancel -> verifyToken, verifyCustomer
+router.patch(
+  "/api/bookings/:id/cancel",
+  verifyToken(),
+  verifyCustomer(),
+  cancelBooking,
 );
 
 export default router;

@@ -161,18 +161,31 @@ export async function createCheckoutSession(req, res) {
     const existingPayment = await payments.findOne({
       bookingId: bookingKey,
       customerId: String(user.id),
-      status: "pending",
-      $or: [
-        { sessionId: { $exists: true } },
-        { paymentIntentId: { $exists: true } },
+      $and: [
+        {
+          $or: [
+            { paymentStatus: "pending" },
+            { status: "pending" },
+          ],
+        },
+        {
+          $or: [
+            { stripeSessionId: { $exists: true, $ne: null } },
+            { sessionId: { $exists: true, $ne: null } },
+            { paymentIntentId: { $exists: true, $ne: null } },
+          ],
+        },
       ],
     });
 
     if (existingPayment) {
+      const existingSessionId =
+        existingPayment.stripeSessionId || existingPayment.sessionId;
+
       // If the existing session is still open, return its URL
-      if (existingPayment.sessionId) {
+      if (existingSessionId) {
         const existingSession = await stripe.checkout.sessions.retrieve(
-          existingPayment.sessionId
+          existingSessionId
         );
 
         if (
@@ -218,12 +231,23 @@ export async function createCheckoutSession(req, res) {
           }
 
           // Mark payment as succeeded
+          const existingTransactionId =
+            typeof existingSession.payment_intent === "string"
+              ? existingSession.payment_intent
+              : existingPayment.transactionId ||
+                existingPayment.paymentIntentId ||
+                null;
+
           await payments.updateOne(
             { _id: existingPayment._id },
             {
               $set: {
+                paymentStatus: "paid",
                 status: "succeeded",
-                paymentIntentId: existingPayment.paymentIntentId,
+                transactionId: existingTransactionId,
+                paymentIntentId: existingTransactionId,
+                stripeSessionId: existingSession.id,
+                sessionId: existingSession.id,
                 paidAt: new Date(),
                 updatedAt: new Date(),
               },
@@ -242,6 +266,7 @@ export async function createCheckoutSession(req, res) {
           { _id: existingPayment._id },
           {
             $set: {
+              paymentStatus: "expired",
               status: "expired",
               updatedAt: new Date(),
             },
@@ -277,8 +302,14 @@ export async function createCheckoutSession(req, res) {
             { _id: existingPayment._id },
             {
               $set: {
+                paymentStatus: "paid",
                 status: "succeeded",
-                paymentIntentId: existingPayment.paymentIntentId,
+                transactionId:
+                  existingPayment.transactionId ||
+                  existingPayment.paymentIntentId ||
+                  existingIntent.id,
+                paymentIntentId:
+                  existingPayment.paymentIntentId || existingIntent.id,
                 paidAt: new Date(),
                 updatedAt: new Date(),
               },
@@ -302,13 +333,22 @@ export async function createCheckoutSession(req, res) {
     await payments.insertOne({
       _id: paymentId,
       bookingId: bookingKey,
+      serviceTitle: booking.serviceTitle || "FixMate Repair Service",
       customerId: String(user.id),
+      customerName: booking.customerName || user.name || "",
       customerEmail: user.email,
+      technicianName: booking.technicianName || "",
+      technicianEmail: booking.technicianEmail || "",
       amount,
       currency,
+      transactionId: null,
+      stripeSessionId: null,
+      paymentStatus: "pending",
+      // Compatibility aliases used by older dashboard queries.
       status: "pending",
       sessionId: null,
       paymentIntentId: null,
+      paidAt: null,
       createdAt: now,
       updatedAt: now,
     });
@@ -322,6 +362,7 @@ export async function createCheckoutSession(req, res) {
           paymentId: String(paymentId),
           bookingId: bookingKey,
           customerId: String(user.id),
+          customerEmail: user.email || "",
         },
         line_items: [
           {
@@ -338,16 +379,16 @@ export async function createCheckoutSession(req, res) {
           },
         ],
         success_url:
-          `${clientUrl}/dashboard/customer/bookings?payment=success` +
-          `&session_id={CHECKOUT_SESSION_ID}`,
+          `${clientUrl}/payment/success?session_id={CHECKOUT_SESSION_ID}`,
         cancel_url:
-          `${clientUrl}/dashboard/customer/bookings?payment=cancelled`,
+          `${clientUrl}/payment/cancel`,
       });
 
       await payments.updateOne(
         { _id: paymentId },
         {
           $set: {
+            stripeSessionId: session.id,
             sessionId: session.id,
             checkoutUrl: session.url,
             updatedAt: new Date(),
@@ -367,6 +408,7 @@ export async function createCheckoutSession(req, res) {
         {
           $set: {
             status: "failed",
+            paymentStatus: "failed",
             updatedAt: new Date(),
           },
         }
@@ -393,7 +435,7 @@ export async function verifyPayment(req, res) {
   const user = req.authUser;
   const sessionId = req.query.session_id;
 
-  if (!sessionId) {
+  if (!sessionId || typeof sessionId !== "string") {
     return sendError(res, "Session ID is required.", 400);
   }
 
@@ -402,110 +444,262 @@ export async function verifyPayment(req, res) {
     const session = await stripe.checkout.sessions.retrieve(sessionId);
 
     if (session.payment_status !== "paid") {
-      return sendError(
-        res,
-        "Payment not completed.",
-        409
-      );
+      return sendError(res, "Payment not completed.", 409);
     }
 
-    const bookingId = String(session.client_reference_id || "");
-    const paymentId = String(session.metadata?.paymentId || "");
+    const bookingId = String(
+      session.client_reference_id || session.metadata?.bookingId || "",
+    );
 
     if (!bookingId) {
       return sendError(res, "Booking ID is missing.", 400);
     }
 
+    const booking = await findBookingById(bookingId);
+
+    if (!booking || !isCustomerOwner(booking, user)) {
+      return sendError(res, "Booking not found.", 404);
+    }
+
+    if (booking.status !== "completed") {
+      return sendError(res, "Only completed bookings can be paid.", 409);
+    }
+
+    const amount = Number((Number(session.amount_total) / 100).toFixed(2));
+    const expectedAmount = Number(booking.finalAmount);
+
+    if (
+      !Number.isFinite(amount) ||
+      amount <= 0 ||
+      !Number.isFinite(expectedAmount) ||
+      Math.abs(amount - expectedAmount) > 0.01
+    ) {
+      return sendError(res, "Payment amount does not match the booking.", 409);
+    }
+
+    const currency = String(session.currency || "usd").toLowerCase();
+
+    if (currency !== getStripeCurrency()) {
+      return sendError(res, "Payment currency does not match.", 409);
+    }
+
+    const transactionId =
+      typeof session.payment_intent === "string"
+        ? session.payment_intent
+        : session.id;
+
     const paymentsCollection = getDatabase().collection("payments");
     const bookingsCollection = getDatabase().collection("bookings");
+    const now = new Date();
 
-    // Check if this payment already exists for this booking (idempotency)
-    let payment = await paymentsCollection.findOne({
+    const existingPayment = await paymentsCollection.findOne({
       bookingId,
       $or: [
-        { sessionId: sessionId },
-        { paymentIntentId: paymentId },
+        { stripeSessionId: sessionId },
+        { sessionId },
       ],
     });
 
-    if (!payment) {
-      // Create payment record if it doesn't exist
-      const amount = Math.round(
-        Number(session.amount_total) / 100
-      );
+    let paymentId = existingPayment?._id ?? null;
 
-      payment = await paymentsCollection.insertOne({
-        bookingId,
-        customerId: user.id,
-        customerEmail: user.email,
-        amount,
-        currency: session.currency || "usd",
-        status: "succeeded",
-        sessionId,
-        paymentIntentId: paymentId,
-        paidAt: new Date(),
-        createdAt: new Date(),
-        updatedAt: new Date(),
-      }).then(() => {
-        return {
-          ...payment,
-          _id: payment.insertedId,
-        };
-      });
-    }
-
-    // Update booking payment status
-    const booking = await findBookingById(bookingId);
-    if (booking) {
-      await bookingsCollection.updateOne(
-        { ...getBookingLookup(booking) },
+    if (paymentId) {
+      await paymentsCollection.updateOne(
+        { _id: paymentId },
         {
           $set: {
+            serviceTitle:
+              booking.serviceTitle ||
+              existingPayment.serviceTitle ||
+              "FixMate Repair Service",
+            customerName:
+              booking.customerName ||
+              existingPayment.customerName ||
+              user.name ||
+              "",
+            customerEmail: booking.customerEmail || user.email,
+            technicianName:
+              booking.technicianName || existingPayment.technicianName || "",
+            technicianEmail:
+              booking.technicianEmail || existingPayment.technicianEmail || "",
+            amount,
+            currency,
+            transactionId,
+            paymentIntentId: transactionId,
+            stripeSessionId: sessionId,
+            sessionId,
             paymentStatus: "paid",
-            paidAt: new Date(),
+            status: "succeeded",
+            paidAt: existingPayment.paidAt || now,
+            updatedAt: now,
           },
-        }
+        },
       );
+    } else {
+      const insertResult = await paymentsCollection.insertOne({
+        bookingId,
+        serviceTitle:
+          booking.serviceTitle || "FixMate Repair Service",
+        customerId: String(user.id),
+        customerName: booking.customerName || user.name || "",
+        customerEmail: booking.customerEmail || user.email,
+        technicianName: booking.technicianName || "",
+        technicianEmail: booking.technicianEmail || "",
+        amount,
+        currency,
+        transactionId,
+        paymentIntentId: transactionId,
+        stripeSessionId: sessionId,
+        sessionId,
+        paymentStatus: "paid",
+        status: "succeeded",
+        paidAt: now,
+        createdAt: now,
+        updatedAt: now,
+      });
+
+      paymentId = insertResult.insertedId;
     }
+
+    await bookingsCollection.updateOne(
+      {
+        ...getBookingLookup(booking),
+        status: "completed",
+      },
+      {
+        $set: {
+          paymentStatus: "paid",
+          paidAt: now,
+          transactionId,
+        },
+      },
+    );
 
     return res.status(200).json({
       data: {
         status: "paid",
         bookingId,
-        amount: session.amount_total,
-        currency: session.currency,
+        paymentId: paymentId ? String(paymentId) : null,
+        amount,
+        currency,
+        transactionId,
       },
     });
   } catch (error) {
     console.error("Payment verification failed:", error);
-    return sendError(
-      res,
-      "Payment verification failed.",
-      500
-    );
+    return sendError(res, "Payment verification failed.", 500);
   }
 }
 
 // GET /api/payments/history -> verifyToken, verifyCustomer
 export async function getCustomerPaymentHistory(req, res) {
   const user = req.authUser;
-  
+
   if (!user?.id) {
     return sendError(res, "Authenticated customer not found.", 401);
   }
 
-  const paymentsCollection = getDatabase().collection("payments");
-  
-  const payments = await paymentsCollection
-    .find({ customerId: user.id })
-    .sort({ createdAt: -1 })
-    .limit(100)
-    .toArray();
+  try {
+    const database = getDatabase();
+    const paymentsCollection = database.collection("payments");
+    const bookingsCollection = database.collection("bookings");
 
-  return res.status(200).json({
-    success: true,
-    data: payments
-  });
+    const identity = [{ customerId: String(user.id) }];
+
+    if (user.email) {
+      identity.push({ customerEmail: user.email });
+    }
+
+    const payments = await paymentsCollection
+      .find({ $or: identity })
+      .sort({ createdAt: -1 })
+      .limit(100)
+      .toArray();
+
+    const bookingIds = [
+      ...new Set(
+        payments
+          .map((payment) => String(payment.bookingId || ""))
+          .filter(Boolean),
+      ),
+    ];
+
+    let bookingMap = new Map();
+
+    if (bookingIds.length > 0) {
+      const lookup = [
+        { id: { $in: bookingIds } },
+      ];
+      const objectIds = bookingIds
+        .filter((id) => ObjectId.isValid(id))
+        .map((id) => new ObjectId(id));
+
+      if (objectIds.length > 0) {
+        lookup.push({ _id: { $in: objectIds } });
+      }
+
+      const bookings = await bookingsCollection
+        .find({ $or: lookup })
+        .toArray();
+
+      bookingMap = new Map(
+        bookings.flatMap((booking) => {
+          const entries = [];
+          if (booking.id) entries.push([String(booking.id), booking]);
+          if (booking._id) entries.push([String(booking._id), booking]);
+          return entries;
+        }),
+      );
+    }
+
+    const data = payments.map((payment) => {
+      const booking = bookingMap.get(String(payment.bookingId || ""));
+
+      return {
+        id: String(payment._id),
+        bookingId: String(payment.bookingId || ""),
+        serviceTitle:
+          payment.serviceTitle || booking?.serviceTitle || "Repair service",
+        technicianName:
+          payment.technicianName || booking?.technicianName || "—",
+        technicianEmail:
+          payment.technicianEmail || booking?.technicianEmail || "",
+        amount: Number(payment.amount) || 0,
+        currency: String(payment.currency || "usd").toUpperCase(),
+        transactionId:
+          payment.transactionId ||
+          payment.paymentIntentId ||
+          payment.stripeSessionId ||
+          payment.sessionId ||
+          null,
+        stripeSessionId:
+          payment.stripeSessionId || payment.sessionId || null,
+        paymentStatus:
+          payment.paymentStatus ||
+          (payment.status === "succeeded" ? "paid" : payment.status) ||
+          "pending",
+        status: payment.status || payment.paymentStatus || "pending",
+        paidAt:
+          payment.paidAt ||
+          payment.updatedAt ||
+          payment.createdAt ||
+          null,
+        date:
+          payment.paidAt ||
+          payment.updatedAt ||
+          payment.createdAt ||
+          null,
+      };
+    });
+
+    return res.status(200).json({
+      success: true,
+      data,
+      total: data.length,
+    });
+  } catch (error) {
+    console.error("Failed to load payment history.", error);
+    return sendError(res, "Payment history could not be loaded.", 500);
+  }
 }
 
 
@@ -556,13 +750,15 @@ export async function handleStripeWebhook(req, res) {
       if (paymentId && ObjectId.isValid(paymentId)) {
         payment = await payments.findOne({
           _id: new ObjectId(paymentId),
-          sessionId: session.id,
         });
       }
 
       if (!payment) {
         payment = await payments.findOne({
-          sessionId: session.id,
+          $or: [
+            { stripeSessionId: session.id },
+            { sessionId: session.id },
+          ],
         });
       }
 
@@ -577,9 +773,13 @@ export async function handleStripeWebhook(req, res) {
         return res.status(400).send("Booking ID is missing.");
       }
 
+      const currentPaymentState =
+        payment.paymentStatus ||
+        (payment.status === "succeeded" ? "paid" : payment.status);
+
       if (
-        payment.status !== "pending" &&
-        payment.status !== "succeeded"
+        currentPaymentState !== "pending" &&
+        currentPaymentState !== "paid"
       ) {
         return res.status(409).send("Payment is not pending.");
       }
@@ -611,6 +811,9 @@ export async function handleStripeWebhook(req, res) {
           ? session.payment_intent
           : null;
 
+      const transactionId =
+        paymentIntentId || payment.transactionId || session.id;
+
       const result = await bookings.updateOne(
         {
           ...getBookingLookup(booking),
@@ -621,6 +824,7 @@ export async function handleStripeWebhook(req, res) {
           $set: {
             paymentStatus: "paid",
             paidAt: new Date(),
+            transactionId,
             stripePaymentIntentId: paymentIntentId,
           },
         }
@@ -638,8 +842,12 @@ export async function handleStripeWebhook(req, res) {
         { _id: payment._id },
         {
           $set: {
+            paymentStatus: "paid",
             status: "succeeded",
+            transactionId,
             paymentIntentId,
+            stripeSessionId: session.id,
+            sessionId: session.id,
             paidAt: payment.paidAt || new Date(),
             updatedAt: new Date(),
           },
@@ -658,11 +866,16 @@ export async function handleStripeWebhook(req, res) {
 
       await payments.updateOne(
         {
-          sessionId: session.id,
+          $or: [
+            { stripeSessionId: session.id },
+            { sessionId: session.id },
+          ],
         },
         {
           $set: {
-            status: "pending",
+            paymentStatus: "expired",
+            status: "expired",
+            updatedAt: new Date(),
           },
         }
       );
