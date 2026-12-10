@@ -18,7 +18,8 @@ export const serviceModes = ["Home Visit", "Shop Drop-off"];
 // GET /api/services — server-side search, filter, sort, pagination
 export async function listPublicServices(req, res) {
   try {
-    const { page, limit, search, q, category, serviceMode, sort } = req.query;
+    const { page, limit, search, q, category, serviceMode, serviceArea, sort } =
+      req.query;
     const searchTerm =
       typeof search === "string" && search.trim()
         ? search
@@ -34,6 +35,7 @@ export async function listPublicServices(req, res) {
       search: searchTerm,
       category: typeof category === "string" ? category : undefined,
       serviceMode: typeof serviceMode === "string" ? serviceMode : undefined,
+      serviceArea: typeof serviceArea === "string" ? serviceArea : undefined,
       sort: typeof sort === "string" ? sort : undefined,
     });
 

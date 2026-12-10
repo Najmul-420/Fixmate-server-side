@@ -63,6 +63,11 @@ export function toServiceRecord(record) {
   };
 }
 
+// Escape user-supplied text before it is used inside a regular expression.
+function escapeRegex(value) {
+  return String(value).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
 // Search & filter helpers
 export async function searchServices({
   page = 1,
@@ -70,6 +75,7 @@ export async function searchServices({
   search,
   category,
   serviceMode,
+  serviceArea,
   sort = "newest",
 } = {}) {
   const skip = (page - 1) * limit;
@@ -79,19 +85,33 @@ export async function searchServices({
   };
 
   if (search) {
+    const pattern = escapeRegex(search);
     match.$or = [
-      { title: { $regex: search, $options: "i" } },
-      { category: { $regex: search, $options: "i" } },
-      { description: { $regex: search, $options: "i" } },
+      { title: { $regex: pattern, $options: "i" } },
+      { category: { $regex: pattern, $options: "i" } },
+      { description: { $regex: pattern, $options: "i" } },
+      { serviceArea: { $regex: pattern, $options: "i" } },
     ];
   }
 
+  // Category and area are controlled values, so match them exactly instead of
+  // substring-matching ("AC" must not also match "Washing Machine").
   if (category && category !== "All") {
-    match.category = { $regex: category, $options: "i" };
+    match.category = {
+      $regex: `^${escapeRegex(category)}$`,
+      $options: "i",
+    };
   }
 
   if (serviceMode && serviceMode !== "All") {
     match.serviceMode = serviceMode;
+  }
+
+  if (serviceArea && serviceArea !== "All") {
+    match.serviceArea = {
+      $regex: `^${escapeRegex(serviceArea)}$`,
+      $options: "i",
+    };
   }
 
   let sortOption = { createdAt: -1 };
