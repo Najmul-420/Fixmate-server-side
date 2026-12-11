@@ -30,9 +30,17 @@ const DEFAULT_PRODUCTION_ORIGINS = [
   "https://fixmate-client-murex-gamma.vercel.app",
 ];
 
-// Every Vercel preview/branch deployment shares this suffix. Better Auth and
-// `isTrustedOrigin` both support wildcard matching.
-const DEFAULT_PREVIEW_PATTERNS = ["https://*.vercel.app"];
+// All FixMate client preview/branch deployments follow this pattern, e.g.
+// https://fixmate-client-f2yztb4yt-najmul6.vercel.app
+// https://fixmate-client-git-branch-najmul6.vercel.app
+//
+// Scoping the wildcard to `fixmate-client-*` covers every preview of this app
+// without trusting unrelated `*.vercel.app` projects. Add a broader pattern via
+// TRUSTED_ORIGINS if a custom preview domain is ever needed.
+const DEFAULT_PREVIEW_PATTERNS = [
+  "https://fixmate-client-*.vercel.app",
+  "https://fixmate-client.vercel.app",
+];
 
 function wildcardToRegExp(pattern) {
   const escaped = pattern
@@ -46,7 +54,7 @@ function wildcardToRegExp(pattern) {
  *
  * Sources:
  * - `CLIENT_URL`, `FRONTEND_URL`, `TRUSTED_ORIGINS` (comma-separated)
- * - the canonical production frontend and `*.vercel.app` previews
+ * - the canonical production frontend and `fixmate-client-*` previews
  * - the backend's own deployed origin
  * - local development origins
  */
