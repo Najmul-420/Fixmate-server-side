@@ -133,12 +133,25 @@ export async function updateServiceApproval(req, res) {
 export async function getAdminStats(req, res) {
   try {
     const database = getDatabase();
-    const [totalUsers, totalTechnicians, pendingServices, totalServices, bookings, payments] =
+    const [
+      totalUsers,
+      totalTechnicians,
+      pendingServices,
+      approvedServices,
+      totalServices,
+      paidBookings,
+      totalBookings,
+      bookings,
+      payments,
+    ] =
       await Promise.all([
         database.collection("user").countDocuments({}),
         database.collection("user").countDocuments({ role: "technician" }),
         database.collection("services").countDocuments({ approvalStatus: "pending" }),
+        database.collection("services").countDocuments({ approvalStatus: "approved" }),
         database.collection("services").countDocuments({}),
+        database.collection("bookings").countDocuments({ paymentStatus: "paid" }),
+        database.collection("bookings").countDocuments({}),
         database
           .collection("bookings")
           .aggregate([{ $group: { _id: "$status", count: { $sum: 1 } } }])
@@ -184,7 +197,10 @@ export async function getAdminStats(req, res) {
         totalUsers,
         totalTechnicians,
         pendingServices,
+        approvedServices,
         totalServices,
+        totalBookings,
+        paidBookings,
         totalRevenue,
         bookingCounts,
         paymentCounts,
