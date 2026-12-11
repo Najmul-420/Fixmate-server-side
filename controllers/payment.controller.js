@@ -66,6 +66,10 @@ function toISOString(value) {
     : date.toISOString();
 }
 
+function escapeRegExp(value) {
+  return String(value).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
 // POST /api/payments/create-checkout-session -> verifyToken, verifyCustomer
 export async function createCheckoutSession(req, res) {
   const user = req.authUser;
@@ -598,22 +602,61 @@ export async function getCustomerPaymentHistory(req, res) {
     return sendError(res, "Authenticated customer not found.", 401);
   }
 
+  const requestedPage = Number(req.query?.page);
+  const requestedLimit = Number(req.query?.limit);
+
+  const page =
+    Number.isFinite(requestedPage) && requestedPage > 0
+      ? Math.floor(requestedPage)
+      : 1;
+  const limit =
+    Number.isFinite(requestedLimit) && requestedLimit > 0
+      ? Math.min(Math.floor(requestedLimit), 50)
+      : 10;
+
   try {
     const database = getDatabase();
     const paymentsCollection = database.collection("payments");
     const bookingsCollection = database.collection("bookings");
 
+    // Match both the stable user id and the email so older payment documents
+    // (and seeded/stripe-created ones) are still found. ObjectId ids are also
+    // supported in case a document was written before ids were stringified.
     const identity = [{ customerId: String(user.id) }];
 
-    if (user.email) {
-      identity.push({ customerEmail: user.email });
+    if (ObjectId.isValid(user.id)) {
+      identity.push({ customerId: new ObjectId(user.id) });
     }
 
-    const payments = await paymentsCollection
-      .find({ $or: identity })
-      .sort({ createdAt: -1 })
-      .limit(100)
-      .toArray();
+    if (user.email) {
+      const email = String(user.email).trim();
+      identity.push({ customerEmail: email });
+      identity.push({
+        customerEmail: {
+          $regex: `^${escapeRegExp(email)}$`,
+          $options: "i",
+        },
+      });
+    }
+
+    const filter = { $or: identity };
+
+    const total = await paymentsCollection.countDocuments(filter);
+    const totalPages = total === 0 ? 0 : Math.ceil(total / limit);
+    const safePage =
+      totalPages === 0 ? 1 : Math.min(Math.max(page, 1), totalPages);
+
+    // Always return a successful, well-formed page. An empty result is a valid
+    // state ("no payments yet"), not an error.
+    const payments =
+      total === 0
+        ? []
+        : await paymentsCollection
+            .find(filter)
+            .sort({ createdAt: -1, paidAt: -1 })
+            .skip((safePage - 1) * limit)
+            .limit(limit)
+            .toArray();
 
     const bookingIds = [
       ...new Set(
@@ -694,7 +737,13 @@ export async function getCustomerPaymentHistory(req, res) {
     return res.status(200).json({
       success: true,
       data,
-      total: data.length,
+      total,
+      pagination: {
+        page: safePage,
+        limit,
+        total,
+        totalPages,
+      },
     });
   } catch (error) {
     console.error("Failed to load payment history.", error);

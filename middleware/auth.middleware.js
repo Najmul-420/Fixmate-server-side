@@ -340,6 +340,13 @@ export function enforcePublicAuthRules(req, res, next) {
     return next();
   }
 
+  // Normalize email input before Better Auth validates credentials. A stray
+  // space or different casing would otherwise produce a false 401 "invalid
+  // credentials" response for an account that actually exists.
+  if (typeof body.email === "string") {
+    body.email = body.email.trim().toLowerCase();
+  }
+
   if (
     path.endsWith("/update-user") && "role" in body
   ) {
