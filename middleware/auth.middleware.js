@@ -1,12 +1,12 @@
 import { ObjectId } from "mongodb";
 import { fromNodeHeaders } from "better-auth/node";
 import { createRemoteJWKSet, jwtVerify } from "jose";
-import { auth } from "../config/auth.js";
+import { auth, betterAuthBaseURL } from "../config/auth.js";
 import { getDatabase } from "../config/db.js";
+import { isTrustedOrigin } from "../config/origins.js";
 import { sendError } from "../utils/response.js";
 
-const authBaseUrl =
-  process.env.BETTER_AUTH_URL || "http://localhost:5000";
+const authBaseUrl = betterAuthBaseURL;
 
 const jwksUrl = new URL("/api/auth/jwks", authBaseUrl);
 
@@ -113,26 +113,50 @@ export function requireAuthUser(role, denialMessage = "Sign in to continue.") {
 // Resource ownership check
 export function requireSameOrigin(req, res, next) {
   const originHeader = req.headers.origin;
-  const forwardedHost = req.headers["x-forwarded-host"];
-  const host = Array.isArray(forwardedHost)
-    ? forwardedHost[0]
-    : forwardedHost || req.headers.host;
 
-  const forwardedProtocol = req.headers["x-forwarded-proto"];
-  const protocol = Array.isArray(forwardedProtocol)
-    ? forwardedProtocol[0]
-    : forwardedProtocol || req.protocol;
+  // Requests without an Origin header are same-origin navigations or
+  // server-to-server calls. Browsers always attach Origin to cross-origin
+  // mutations, so nothing unsafe slips through here.
+  if (!originHeader) {
+    return next();
+  }
 
-  if (!originHeader || !host) {
+  // Explicitly allowlisted frontend origins (production domain, *.vercel.app
+  // previews, CLIENT_URL, localhost) are always valid, even though they differ
+  // from the API host.
+  if (isTrustedOrigin(originHeader)) {
+    return next();
+  }
+
+  const forwardedHostHeader = req.headers["x-forwarded-host"];
+  const forwardedHost = Array.isArray(forwardedHostHeader)
+    ? forwardedHostHeader[0]
+    : forwardedHostHeader;
+
+  // x-forwarded-host can carry a comma-separated chain; the first entry is the
+  // public host the client actually used.
+  const host =
+    String(forwardedHost || "")
+      .split(",")[0]
+      .trim() || req.headers.host;
+
+  const forwardedProtocolHeader = req.headers["x-forwarded-proto"];
+  const forwardedProtocol = Array.isArray(forwardedProtocolHeader)
+    ? forwardedProtocolHeader[0]
+    : forwardedProtocolHeader;
+  const protocol =
+    String(forwardedProtocol || "")
+      .split(",")[0]
+      .trim() || req.protocol;
+
+  if (!host) {
     return sendError(res, "Request origin is not allowed.", 403);
   }
 
   try {
     const origin = new URL(originHeader);
 
-    if (
-      origin.host !== host || origin.protocol !== `${protocol}:`
-    ) {
+    if (origin.host !== host || origin.protocol !== `${protocol}:`) {
       return sendError(res, "Request origin is not allowed.", 403);
     }
   } catch {

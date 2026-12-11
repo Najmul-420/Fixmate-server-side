@@ -4,7 +4,7 @@ import express from "express";
 import cors from "cors";
 
 import { connectToMongoDB } from "./config/db.js";
-import { getTrustedOrigins } from "./config/origins.js";
+import { isTrustedOrigin, logTrustedOrigins } from "./config/origins.js";
 
 import adminRoutes from "./routes/admin.routes.js";
 import authRoutes from "./routes/auth.routes.js";
@@ -20,22 +20,38 @@ import { ensureBookingIndexes } from "./models/booking.model.js";
 const app = express();
 const PORT = process.env.PORT || 5000;
 
-// Allowed frontend origins
-const allowedOrigins = getTrustedOrigins();
+// Behind Vercel's proxy, trust the forwarded protocol/host headers so
+// `req.protocol` and the same-origin checks see the public HTTPS URL.
+app.set("trust proxy", 1);
 
-// CORS configuration
+// CORS configuration for the cross-origin Vercel deployment.
+// `isTrustedOrigin` supports exact origins, CLIENT_URL entries, and
+// wildcard patterns such as https://*.vercel.app.
 app.use(
   cors({
     origin: (origin, callback) => {
-      if (!origin || allowedOrigins.includes(origin)) {
+      if (!origin || isTrustedOrigin(origin)) {
         return callback(null, true);
       }
 
-      return callback(new Error("Not allowed by CORS"));
+      // Do not throw: responding without CORS headers lets the browser surface
+      // the real error instead of a generic 500.
+      return callback(null, false);
     },
     credentials: true,
+    methods: ["GET", "HEAD", "PUT", "PATCH", "POST", "DELETE", "OPTIONS"],
+    allowedHeaders: [
+      "Content-Type",
+      "Authorization",
+      "Accept",
+      "Origin",
+      "X-Requested-With",
+    ],
+    optionsSuccessStatus: 200,
   }),
 );
+
+logTrustedOrigins();
 
 // Initialize MongoDB and booking indexes once per server instance
 let databaseInitializationPromise;

@@ -8,9 +8,38 @@ import { getTrustedOrigins } from "./origins.js";
 
 const trustedOrigins = getTrustedOrigins();
 
+/**
+ * Resolve the public URL of this API.
+ *
+ * `BETTER_AUTH_URL` is authoritative when set. Otherwise fall back to the
+ * stable Vercel production domain / deployment URL so a missing env var does
+ * not silently point production auth at localhost.
+ */
+function resolveBaseURL() {
+  const explicit = String(process.env.BETTER_AUTH_URL || "").trim();
+  if (explicit) return explicit.replace(/\/+$/, "");
+
+  const vercelHost =
+    process.env.VERCEL_PROJECT_PRODUCTION_URL || process.env.VERCEL_URL;
+  if (vercelHost) {
+    const host = String(vercelHost)
+      .replace(/^https?:\/\//, "")
+      .replace(/\/+$/, "");
+    return `https://${host}`;
+  }
+
+  return "http://localhost:5000";
+}
+
+const baseURL = resolveBaseURL();
+const secureCookies = baseURL.startsWith("https://");
+
+console.log(`Better Auth baseURL: ${baseURL}`);
+
+export { baseURL as betterAuthBaseURL };
+
 export const auth = betterAuth({
-  baseURL:
-    process.env.BETTER_AUTH_URL || "http://localhost:5000",
+  baseURL,
 
   // Better Auth default basePath is /api/auth
   secret: process.env.BETTER_AUTH_SECRET,
@@ -21,6 +50,16 @@ export const auth = betterAuth({
 
   advanced: {
     trustedProxyHeaders: true,
+    // Cross-site (frontend and API on different Vercel domains) cookies need
+    // SameSite=None + Secure. Local http development keeps Lax so the cookie
+    // is still stored by the browser.
+    useSecureCookies: secureCookies,
+    defaultCookieAttributes: {
+      sameSite: secureCookies ? "none" : "lax",
+      secure: secureCookies,
+      httpOnly: true,
+      path: "/",
+    },
   },
 
   trustedOrigins,
